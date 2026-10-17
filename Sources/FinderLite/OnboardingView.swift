@@ -107,14 +107,29 @@ struct OnboardingView: View {
                     Button("Add folders") { state.addFolders() }
                         .disabled(state.phase == .needsModel || state.phase == .downloading)
                     if !state.folders.isEmpty, modelReady {
-                        Button("Start indexing") { state.startIndexing() }
+                        Button(state.paused ? "Resume indexing" : "Start indexing") { state.startIndexing() }
                             .buttonStyle(.borderedProminent)
                             .disabled(state.indexing)
                     }
                 }
 
+                if let e = state.estimate {
+                    EstimateBanner(estimate: e)
+                }
+
                 if state.indexing, let p = state.progress {
-                    IndexProgressBar(progress: p, onPause: { state.pauseIndexing() })
+                    IndexProgressBar(progress: p,
+                                     onPause: state.pauseRequested ? nil : { state.pauseIndexing() })
+                    if state.pauseRequested {
+                        Text("Pausing after the current file...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if state.paused {
+                    Text("Paused at \((state.progress?.filesDone ?? 0).formatted()) of \((state.progress?.filesTotal ?? 0).formatted()) files. Press Resume to carry on.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             }
         }
@@ -162,7 +177,7 @@ struct IndexProgressBar: View {
                 Text("\(progress.chunksDone.formatted()) chunks")
                 Text(String(format: "%.1f chunks/s", progress.chunksPerSecond))
                 if let eta = progress.etaSeconds {
-                    Text("about \(eta < 90 ? "\(Int(eta))s" : "\(Int(eta / 60))m") left")
+                    Text("about \(Duration.short(eta)) left")
                 }
                 Spacer()
                 if let onPause {
@@ -181,5 +196,61 @@ struct IndexProgressBar: View {
             }
         }
         .padding(.top, 4)
+    }
+}
+
+/// Says how much work a first pass is before the user commits to it. A silent hour long index is
+/// the fastest way to make someone think the app has hung.
+struct EstimateBanner: View {
+    let estimate: AppState.IndexEstimate
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: estimate.isHeavy ? "exclamationmark.triangle.fill" : "clock")
+                .foregroundStyle(estimate.isHeavy ? .orange : .secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(headline)
+                    .font(.callout)
+                    .fontWeight(.medium)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill((estimate.isHeavy ? Color.orange : Color.secondary).opacity(0.12))
+        )
+    }
+
+    private var headline: String {
+        if estimate.files == 0 { return "No readable files found in those folders" }
+        if estimate.isUpToDate { return "All \(estimate.files.formatted()) files are indexed" }
+        let n = estimate.pending.formatted()
+        if estimate.isHeavy {
+            return "\(n) files to index. On this Mac that is roughly \(Duration.human(estimate.seconds)) for the first pass."
+        }
+        return "\(n) files to index, well under a minute."
+    }
+
+    private var detail: String {
+        if estimate.files == 0 {
+            return "Finder Lite reads text, Markdown, code and PDFs. Images, audio and video are out of scope."
+        }
+        if estimate.isUpToDate {
+            return "Nothing to do right now. New and changed files are picked up when you press Index now."
+        }
+        var parts: [String] = []
+        parts.append("Search works while it runs, and you can pause any time.")
+        if estimate.isHeavy {
+            parts.append("After the first pass only changed files are re-indexed.")
+        }
+        if !estimate.measured {
+            parts.append("A rough estimate until this Mac has completed one pass.")
+        }
+        return parts.joined(separator: " ")
     }
 }

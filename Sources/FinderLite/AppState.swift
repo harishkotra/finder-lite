@@ -7,6 +7,19 @@ import SwiftUI
 final class AppState: ObservableObject {
     enum Phase { case needsModel, downloading, needsFolders, ready }
 
+    /// What the user is about to be in for, worked out from a folder walk plus this machine's
+    /// measured throughput (or a conservative default before the first run). `pending` is the point:
+    /// after the first pass there is nothing to do, and the app should say nothing rather than
+    /// re-announcing the whole folder every launch.
+    struct IndexEstimate {
+        let files: Int
+        let pending: Int
+        let seconds: Double
+        let measured: Bool
+        var isHeavy: Bool { seconds > 60 }
+        var isUpToDate: Bool { pending == 0 }
+    }
+
     @Published var phase: Phase = .needsModel
     @Published var downloadProgress: Double = 0
     @Published var folders: [String] = []
@@ -18,6 +31,8 @@ final class AppState: ObservableObject {
     @Published var progress: IndexProgress?
     @Published var indexing = false
     @Published var paused = false
+    @Published var pauseRequested = false
+    @Published var estimate: IndexEstimate?
     @Published var errorMessage: String?
     @Published var modelDescription = ""
     @Published var hasSearched = false
@@ -34,9 +49,26 @@ final class AppState: ObservableObject {
                 Task { @MainActor in self.modelDescription = d }
             }
             refreshStats()
+            refreshEstimate()
             if !folders.isEmpty { startIndexing() }
         case .missing, .corrupt:
             phase = .needsModel
+        }
+    }
+
+    /// Walks the chosen folders and works out how long a first pass would take, so the app can say
+    /// so before the user starts, rather than after.
+    func refreshEstimate() {
+        let urls = folders.map { URL(fileURLWithPath: $0) }
+        guard !urls.isEmpty else { estimate = nil; return }
+        Engine.shared.scan(folders: urls) { result, rate, measured in
+            Task { @MainActor in
+                self.estimate = IndexEstimate(
+                    files: result.files,
+                    pending: result.pending,
+                    seconds: Indexer.estimate(files: result.pending, filesPerSecond: rate),
+                    measured: measured)
+            }
         }
     }
 
@@ -76,6 +108,7 @@ final class AppState: ObservableObject {
             let chosen = panel.urls.map(\.path)
             folders = Array(Set(folders + chosen)).sorted()
             if case .installed = ModelDownloader.state(), phase == .needsFolders { phase = .ready }
+            refreshEstimate()
         }
     }
 
@@ -84,6 +117,7 @@ final class AppState: ObservableObject {
         try? IndexStore(path: Paths.indexFile.path, dim: 256).removeFolder(path)
         Engine.shared.reloadIndex()
         refreshStats()
+        refreshEstimate()
     }
 
     // MARK: - Indexing
@@ -92,6 +126,7 @@ final class AppState: ObservableObject {
         guard !indexing else { return }
         indexing = true
         paused = false
+        pauseRequested = false
         errorMessage = nil
         let urls = folders.map { URL(fileURLWithPath: $0) }
         guard !urls.isEmpty else { indexing = false; return }
@@ -99,20 +134,38 @@ final class AppState: ObservableObject {
         Engine.shared.index(folders: urls, progress: { p in
             Task { @MainActor in
                 self.progress = p
-                if p.finished { self.indexing = false; self.refreshStats() }
+                if p.phase == "paused" {
+                    // The run really stopped: the indexer commits and reports this phase.
+                    self.indexing = false
+                    self.pauseRequested = false
+                    self.paused = true
+                    self.refreshStats()
+                    self.refreshEstimate()
+                }
+                if p.finished {
+                    self.indexing = false
+                    self.paused = false
+                    self.pauseRequested = false
+                    self.refreshStats()
+                    self.refreshEstimate()
+                }
             }
         }, done: { error in
             Task { @MainActor in
                 self.indexing = false
+                self.pauseRequested = false
                 if let error { self.errorMessage = "Indexing stopped: \(error)" }
                 self.refreshStats()
             }
         })
     }
 
+    /// Asks the running pass to stop at the next file boundary. The button reflects the request
+    /// immediately, but `paused` only becomes true when the indexer confirms it has stopped.
     func pauseIndexing() {
+        guard indexing, !pauseRequested else { return }
+        pauseRequested = true
         Engine.shared.requestCancel()
-        paused = true
     }
 
     func refreshStats() {

@@ -139,7 +139,7 @@ public enum FileWalker {
                     continue
                 }
                 if !TextExtract.isSupported(url) { continue }
-                found.append(url)
+                found.append(FSPath.canonical(url))
                 if found.count % 500 == 0 { progress?(found.count) }
             }
         }

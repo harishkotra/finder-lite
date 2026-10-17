@@ -52,11 +52,13 @@ the server schedule them.
 
 The uncomfortable number is the first pass. 10,000 files is about 1.3 hours. That is not a bug to
 fix, it is the cost of reading and embedding every file once, and it shaped the UI more than anything
-else: the progress bar shows files, chunks, a rate and an estimate, indexing runs on a background
-queue, it can be paused, and search works against whatever is already indexed. A first run that
-blocks the app for an hour is a first run nobody completes.
+else: the app walks your folders and tells you what you are in for before you commit ("about 12,430
+files, roughly 1h 40m on this Mac"), using the rate it measured on a previous run rather than a
+guess. Indexing runs on a background queue, it can be paused and resumed, and search works against
+whatever is already indexed. A first run that blocks the app for an hour is a first run nobody
+completes.
 
-## Seven traps, all of them real
+## Nine traps, all of them real
 
 **1. The encoder asserts on batch size.** My first benchmark run died with
 `GGML_ASSERT(cparams.n_ubatch >= n_tokens && "encoder requires n_ubatch >= n_tokens")`. For this
@@ -93,6 +95,22 @@ references when the process tears down. Anything still holding a model at exit a
 guess was `llama_backend_free` and that was wrong: the fix is to release the model before
 termination. I only found it because I wrote a headless mode that drives the app's own state machine
 and returns an exit code.
+
+**8. A Pause button that lied.** This one came back from a real user, which is the best kind of bug
+report. Pressing Pause did nothing: indexing ran to completion while the status line said paused. The
+cause is a one liner with teeth. The cancel flag was set through the same serial queue that the
+indexing run occupies for its entire duration, so the write queued up behind the very work it was
+supposed to interrupt. It landed the moment indexing finished, which is the one moment it is
+useless. Anything that has to interrupt work must not share that work's queue. The flag now lives
+behind a lock, and `pausetest` fails the build if it ever regresses. The UI changed too: Pause now
+says "pausing after this file" and only claims "paused" once the indexer confirms it stopped and
+committed.
+
+**9. Two spellings of the same path.** `FileManager.enumerator` resolves symlinks, so a folder opened
+as `/var/...` produces files stored as `/private/var/...`. Removing that folder then matched nothing,
+because the prefix comparison never lined up, and its rows stayed in the index forever. Found by
+checking the row count before and after a test that removes a folder. Every path now goes through
+one canonical helper on the way in and on the way out.
 
 ## What is in the index
 

@@ -139,9 +139,11 @@ $BIN stats
 $BIN bench ~/Documents --files 200   # what your machine actually does
 $BIN selftest                        # verify the pipeline against itself
 $BIN smoke                           # drive the app's state machine with no window
+$BIN pausetest                       # prove that Pause actually stops a running index
 ```
 
-Useful flags: `--dim 768|512|256|128`, `--limit N`, `--files N`, `--cpu`.
+Useful flags: `--dim 768|512|256|128`, `--limit N`, `--files N`, `--stop-after N` (index for at most
+N seconds, then stop cleanly), `--cpu`.
 
 The index lives at `~/Library/Application Support/FinderLite/index.sqlite3`, the model next to it in
 `models/`. Delete that folder and you are back to a clean slate.
@@ -211,6 +213,22 @@ Point `FINDERLITE_HOME` at an empty folder and it reports `needsModel`, which is
 screen. Add only the model and it reports `needsFolders`, which is the second one. That is how the
 onboarding branches are tested without a GUI session.
 
+**6. Pause actually pauses.**
+
+```bash
+$BIN pausetest
+corpus: 200 files written, 200 indexable
+indexing for 8 seconds, then pressing Pause the way the button does
+indexer returned:      yes
+reported paused phase: yes
+files indexed:         51 of 200
+
+pause stops a running index: PASS
+```
+
+This test exists because Pause was broken and the button did not know it. It also checks that the
+stopped run leaves nothing behind in the index.
+
 ## Design notes, or the traps that cost time
 
 **The encoder asserts on batch size.** `llama.cpp` aborts with
@@ -246,6 +264,30 @@ references when the process tears down. Anything still holding a model at exit a
 `ggml_metal_device_free`, which means the app can crash *while quitting*, after all the work is
 done. The engine releases the model explicitly before termination, and the CLI does the same before
 `exit()`. Nothing to do with `llama_backend_free`, which was the first guess and the wrong one.
+
+**A Pause button that lies.** The cancel flag was set through the same serial queue the indexing run
+occupies for its whole duration, so the write queued up behind the very run it was meant to stop.
+Indexing carried on to the end while the status line said paused. Anything that has to interrupt
+work must not share that work's queue: the flag is now behind a lock, and `pausetest` fails if this
+ever regresses. The UI also changed: pressing Pause says "pausing after this file", and "paused"
+only appears once the indexer confirms it has stopped and committed.
+
+**Two spellings of the same path.** `FileManager.enumerator` resolves symlinks, so a folder opened
+as `/var/...` yields files stored as `/private/var/...`. Removing that folder then matched nothing,
+because the prefix comparison never lined up, and the rows stayed in the index forever. Every path
+now goes through `FSPath.canonical` on the way in and on the way out.
+
+**Two processes, one SQLite file.** The app in a window and a command in a terminal can open the same
+index. SQLite returns `SQLITE_BUSY` immediately when another process holds the write lock, and
+without a busy timeout the second process just fails. With a 10 second timeout it waits its turn:
+measured on this machine, a `stats` run during an active index waited 21 seconds across two lock
+windows and exited 0.
+
+**An estimate beats a progress bar.** The first pass over a large tree is an hour, and an hour of
+unknown is indistinguishable from a hang. The app walks the folders, counts what it would index, and
+says so before the user commits, using this machine's measured rate from a previous run rather than
+a guess. It also refuses to claim more precision than it has: before the first pass it says the rate
+is a default.
 
 **What is not indexed, and why.** iCloud placeholders that are not downloaded locally, anything in
 `node_modules`, `.git`, build output, `Library`, or a virtualenv, files over 8 MB, and anything that

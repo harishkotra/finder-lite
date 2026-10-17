@@ -30,6 +30,10 @@ public final class IndexStore {
         if sqlite3_open(path, &db) != SQLITE_OK {
             throw StoreError.open(String(cString: sqlite3_errmsg(db)))
         }
+        // Two Finder Lite processes can share this file: the app in the menu bar and a command in a
+        // terminal. Without a busy timeout, the second one fails instantly with SQLITE_BUSY instead
+        // of waiting its turn.
+        sqlite3_busy_timeout(db, 10_000)
         try exec("PRAGMA journal_mode=WAL;")
         try exec("PRAGMA synchronous=NORMAL;")
         try exec("PRAGMA foreign_keys=ON;")
@@ -117,17 +121,19 @@ public final class IndexStore {
     public func addFolder(_ url: URL) throws -> Int64 {
         let stmt = try prepare("INSERT OR IGNORE INTO folders(path) VALUES(?);")
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, url.path, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 1, FSPath.canonical(url.path), -1, SQLITE_TRANSIENT)
         sqlite3_step(stmt)
         return Int64(sqlite3_last_insert_rowid(db))
     }
 
     public func removeFolder(_ path: String) throws {
-        try exec("DELETE FROM chunks WHERE file_id IN (SELECT id FROM files WHERE path LIKE '\(path.replacingOccurrences(of: "'", with: "''"))/%');")
-        try exec("DELETE FROM files WHERE path LIKE '\(path.replacingOccurrences(of: "'", with: "''"))/%';")
+        let canonical = FSPath.canonical(path)
+        let escaped = canonical.replacingOccurrences(of: "'", with: "''")
+        try exec("DELETE FROM chunks WHERE file_id IN (SELECT id FROM files WHERE path LIKE '\(escaped)/%');")
+        try exec("DELETE FROM files WHERE path LIKE '\(escaped)/%';")
         let stmt = try prepare("DELETE FROM folders WHERE path=?;")
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 1, canonical, -1, SQLITE_TRANSIENT)
         sqlite3_step(stmt)
     }
 

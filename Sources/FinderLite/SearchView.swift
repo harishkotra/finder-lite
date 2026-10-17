@@ -9,18 +9,58 @@ struct SearchView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            if state.indexing, let p = state.progress {
+            // Say what a pending first pass costs before it is started, not only while it runs.
+            if !state.indexing, !state.paused, let e = state.estimate, e.isHeavy {
+                VStack(alignment: .leading, spacing: 6) {
+                    EstimateBanner(estimate: e)
+                    HStack {
+                        Button("Index now") { state.startIndexing() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        Text("or search what is already indexed")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(Color(nsColor: .controlBackgroundColor))
+                Divider()
+            }
+            if state.indexing || state.paused {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Indexing in the background. Search works on what is already indexed.")
-                            .font(.caption)
+                        if state.paused {
+                            Image(systemName: "pause.circle").foregroundStyle(.orange)
+                            Text("Indexing paused at \((state.progress?.filesDone ?? 0).formatted()) of \((state.progress?.filesTotal ?? 0).formatted()) files. Search still works on what is indexed.")
+                                .font(.caption)
+                        } else {
+                            ProgressView().controlSize(.small)
+                            Text("Indexing in the background. Search works on what is already indexed.")
+                                .font(.caption)
+                        }
                         Spacer()
-                        Button("Pause") { state.pauseIndexing() }
-                            .buttonStyle(.link)
-                            .font(.caption)
+                        if state.paused {
+                            Button("Resume") { state.startIndexing() }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                        } else if state.pauseRequested {
+                            Text("pausing after this file...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Pause") { state.pauseIndexing() }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                        }
                     }
-                    IndexProgressBar(progress: p)
+                    if let p = state.progress {
+                        IndexProgressBar(progress: p)
+                    }
+                    if let e = state.estimate, e.isHeavy {
+                        EstimateBanner(estimate: e)
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
@@ -119,7 +159,8 @@ struct SearchView: View {
             Button {
                 state.startIndexing()
             } label: {
-                Label(state.indexing ? "Indexing..." : "Index now", systemImage: "arrow.triangle.2.circlepath")
+                Label(state.indexing ? "Indexing..." : (state.paused ? "Resume indexing" : "Index now"),
+                      systemImage: "arrow.triangle.2.circlepath")
             }
             .buttonStyle(.link)
             .disabled(state.indexing)

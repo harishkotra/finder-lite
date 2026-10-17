@@ -10,7 +10,16 @@ final class Engine {
     private var store: IndexStore?
     private var embedder: Embedder?
     private var searcher: SearchEngine?
-    private var cancelRequested = false
+
+    /// Cancellation must be settable while `index` is running, and `index` occupies the serial
+    /// queue for its whole duration. Setting this through the queue was a bug: the write would sit
+    /// behind the run it was meant to stop, so Pause only took effect once indexing had finished.
+    private let cancelLock = NSLock()
+    private var _cancelRequested = false
+    private var cancelRequested: Bool {
+        get { cancelLock.lock(); defer { cancelLock.unlock() }; return _cancelRequested }
+        set { cancelLock.lock(); _cancelRequested = newValue; cancelLock.unlock() }
+    }
 
     var dim: Int = 256
 
@@ -45,7 +54,17 @@ final class Engine {
     }
 
     func requestCancel() {
-        queue.async { self.cancelRequested = true }
+        cancelRequested = true      // lock protected, deliberately not routed through the queue
+    }
+
+    /// Counts what a folder walk would find, without embedding anything. Cheap enough to run
+    /// whenever the folder list changes, which is what lets the UI warn before indexing starts.
+    func scan(folders: [URL], done: @escaping (ScanResult, Double, Bool) -> Void) {
+        queue.async {
+            let result = Indexer.plan(folders: folders, store: self.store)
+            let stored = self.store?.meta("files_per_second").flatMap(Double.init)
+            done(result, stored ?? Indexer.defaultFilesPerSecond, stored != nil)
+        }
     }
 
     func index(folders: [URL],

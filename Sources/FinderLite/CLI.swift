@@ -17,6 +17,7 @@ enum CLI {
             case "bench":           try bench(rest)
             case "selftest":        try selftest()
             case "smoke":           smoke()
+            case "pausetest":       pausetest()
             case "help", "-h", "--help": printHelp()
             default:
                 FileHandle.standardError.write(Data("unknown command: \(command)\n\n".utf8))
@@ -43,11 +44,13 @@ enum CLI {
           finder-lite bench <folder>      measure embedding throughput on your machine
           finder-lite selftest            verify the embedding pipeline against itself
           finder-lite smoke               drive the app's own state machine with no window
+          finder-lite pausetest           prove that Pause actually stops a running index
 
         Options
           --dim N        vector dimension: 768, 512, 256 (default) or 128
           --limit N      number of search results (default 10)
           --files N      files to sample in bench (default 100)
+          --stop-after N index for at most N seconds, then stop cleanly
           --cpu          run the encoder on the CPU instead of the GPU
         """)
     }
@@ -85,9 +88,28 @@ enum CLI {
         for f in folders { try store.addFolder(f) }
         print("model: \(embedder.description)")
 
+        // Say how much work this is before doing any of it.
+        let plan = Indexer.plan(folders: folders, store: store)
+        let storedRate = store.meta("files_per_second").flatMap(Double.init)
+        let rate = storedRate ?? Indexer.defaultFilesPerSecond
+        let estimate = Indexer.estimate(files: plan.pending, filesPerSecond: rate)
+        let volume = ByteCountFormatter.string(fromByteCount: plan.bytes, countStyle: .file)
+        print("found: \(plan.files) indexable files, \(volume); \(plan.pending) need indexing")
+        if plan.pending == 0 {
+            print("estimated time: nothing to do")
+        } else {
+            print("estimated time: \(Duration.human(estimate)) at \(String(format: "%.2f", rate)) files/s"
+                  + (storedRate == nil ? " (default rate, measured on the first run)" : " (measured on this machine)"))
+        }
+        if let stop = opts["stop-after"].flatMap(Double.init) {
+            print("time boxed: will stop cleanly after \(Duration.human(stop))")
+        }
+
         var lastLine = ""
         let progressLock = NSLock()
-        try indexer.index(folders: folders, progress: { p in
+        try indexer.index(folders: folders,
+                          maxSeconds: opts["stop-after"].flatMap(Double.init),
+                          progress: { p in
             progressLock.lock(); defer { progressLock.unlock() }
             let line: String
             switch p.phase {
@@ -95,9 +117,10 @@ enum CLI {
             case "up to date":       line = "already up to date, nothing changed"
             case "done":
                 line = "done: \(p.filesDone) files, \(p.chunksDone) chunks, \(String(format: "%.1f", p.chunksPerSecond)) chunks/s"
-            case "paused":           line = "paused after \(p.filesDone) files"
+            case "paused":
+                line = "stopped cleanly after \(p.filesDone) files, \(p.chunksDone) chunks. Run index again to carry on."
             default:
-                let eta = p.etaSeconds.map { "eta \(format(seconds: $0))" } ?? "eta ..."
+                let eta = p.etaSeconds.map { "eta \(Duration.short($0))" } ?? "eta ..."
                 line = String(format: "%d/%d files  %d chunks  %.1f chunks/s  %@  %@",
                               p.filesDone, p.filesTotal, p.chunksDone, p.chunksPerSecond, eta, p.currentPath)
             }
@@ -277,6 +300,74 @@ enum CLI {
         dispatchMain()
     }
 
+    /// Proves that Pause stops a run that is already in flight. The bug this guards against is
+    /// subtle: setting the cancel flag through the same serial queue the index occupies means the
+    /// write queues up behind the run it is meant to stop, so Pause only lands once indexing has
+    /// already finished, while the UI happily says "paused".
+    static func pausetest() {
+        guard case .installed = ModelDownloader.state() else {
+            print("model not installed. run: finder-lite download-model")
+            exit(3)
+        }
+
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var paused = false
+            private var done = 0
+            private var total = 0
+            func record(_ p: IndexProgress) {
+                lock.lock(); defer { lock.unlock() }
+                paused = true; done = p.filesDone; total = p.filesTotal
+            }
+            var snapshot: (paused: Bool, done: Int, total: Int) {
+                lock.lock(); defer { lock.unlock() }
+                return (paused, done, total)
+            }
+        }
+
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("finderlite-pausetest", isDirectory: true)
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var written = 0
+        for i in 0..<200 {
+            let body = "Document \(i).\n\n"
+                + String(repeating: "The quick brown fox jumps over the lazy dog near the riverbank. ", count: 30)
+            if (try? body.write(to: root.appendingPathComponent("doc-\(i).md"),
+                                atomically: true, encoding: .utf8)) != nil { written += 1 }
+        }
+        print("corpus: \(written) files written, \(Indexer.plan(folders: [root], store: nil).files) indexable")
+        print("indexing for 8 seconds, then pressing Pause the way the button does")
+
+        let box = Box()
+        let finished = DispatchSemaphore(value: 0)
+        var engineError: String?
+        Engine.shared.index(folders: [root], progress: { p in
+            if p.phase == "paused" { box.record(p) }
+        }, done: { error in
+            if let error { engineError = "\(error)" }
+            finished.signal()
+        })
+
+        Thread.sleep(forTimeInterval: 8)
+        Engine.shared.requestCancel()
+        let outcome = finished.wait(timeout: .now() + 120)
+        let seen = box.snapshot
+
+        print("indexer returned:      \(outcome == .success ? "yes" : "no, timed out")")
+        print("reported paused phase: \(seen.paused ? "yes" : "no")")
+        print("files indexed:         \(seen.done) of \(seen.total)")
+        if let error = engineError { print("engine error:          \(error)") }
+
+        try? IndexStore(path: Paths.indexFile.path, dim: 256).removeFolder(root.path)
+        try? FileManager.default.removeItem(at: root)
+
+        let passed = outcome == .success && seen.paused && seen.done > 0 && seen.done < seen.total
+        print("\npause stops a running index: \(passed ? "PASS" : "FAIL")")
+        Engine.shared.shutdown()
+        exit(passed ? 0 : 1)
+    }
+
     static func parse(_ args: [String]) -> (opts: [String: String], positional: [String]) {
         var opts: [String: String] = [:]
         var positional: [String] = []
@@ -317,9 +408,5 @@ enum CLI {
         return store
     }
 
-    static func format(seconds: Double) -> String {
-        if seconds < 60 { return String(format: "%.0fs", seconds) }
-        if seconds < 3600 { return String(format: "%.0fm", seconds / 60) }
-        return String(format: "%.1fh", seconds / 3600)
-    }
+    static func format(seconds: Double) -> String { Duration.short(seconds) }
 }

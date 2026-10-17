@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 APP_NAME="Finder Lite"
 BUNDLE_ID="xyz.dailybuild.finderlite"
-VERSION="1.0.0"
+VERSION="1.0.1"
 BUILD_DIR="$(swift build -c release --show-bin-path)"
 DIST="dist"
 APP="$DIST/$APP_NAME.app"
