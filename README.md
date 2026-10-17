@@ -1,26 +1,24 @@
 # Finder Lite
 
-Search your Mac by what is inside the file, not what the file is called. Text, Markdown, code and
-PDFs. Everything runs on your machine, offline, with a 295 MB model instead of an 865 MB one.
+Search your Mac by what is inside the file, not what the file is called. Text, Markdown, code and PDFs. Everything runs on your machine, offline, with a 295 MB model instead of an 865 MB one i.e., Google's Embedding Gemma 2.
+
+<img width="897" height="546" alt="Screenshot at Oct 17 22-29-55" src="https://github.com/user-attachments/assets/4a2a5b26-0e84-4bc3-a249-88828762d88a" />
+<img width="899" height="547" alt="Screenshot at Oct 17 22-33-06" src="https://github.com/user-attachments/assets/af8c7297-d180-41bb-8161-c609e1743028" />
+<img width="897" height="545" alt="Screenshot at Oct 17 22-33-34" src="https://github.com/user-attachments/assets/2d03b41b-e95b-456f-836f-ca4b00c1432c" />
+<img width="898" height="546" alt="Screenshot at Oct 17 22-33-57" src="https://github.com/user-attachments/assets/2598c99e-8136-456e-9f0f-42ccbc0fb306" />
+
 
 ---
 
 ## The problem this solves
 
-Spotlight matches names and indexed words. It cannot help when you remember the idea and not the
-filename. "the clause about pets", "the retry logic we wrote for 429s", "where we decided against the
-annual plan" are all searches Spotlight will lose.
+Spotlight matches names and indexed words. It cannot help when you remember the idea and not the filename. "the clause about pets", "the retry logic we wrote for 429s", "where we decided against the annual plan" are all searches Spotlight will lose.
 
-A local embedding model fixes exactly that. `Finder Lite` embeds every chunk of text it can read,
-stores the vectors in one SQLite file, and ranks your files by meaning at query time. No account, no
-cloud call, no telemetry. The network is used once, to download the model.
+A local embedding model fixes exactly that. `Finder Lite` embeds every chunk of text it can read, stores the vectors in one SQLite file, and ranks your files by meaning at query time. No account, no cloud call, no telemetry. The network is used once, to download the model.
 
 ## What makes this one different
 
-There are already good apps in this lane. `DigUp` (4.3k stars, MIT) does local multimodal search over
-photos, audio, video and PDFs with the full 740M EmbeddingGemma 2 build and an 865 MB download.
-`Omni` is a serious native app with a 2.7M file index and an arXiv paper. Google ships its own
-experimental Foresight app.
+There are already good apps in this lane. `DigUp` (4.3k stars, MIT) does local multimodal search over photos, audio, video and PDFs with the full 740M EmbeddingGemma 2 build and an 865 MB download. `Omni` is a serious native app with a 2.7M file index and an arXiv paper. Google ships its own experimental Foresight app.
 
 Finder Lite is deliberately the small one:
 
@@ -32,8 +30,7 @@ Finder Lite is deliberately the small one:
 | RAM while idle | none, the model is not loaded | varies |
 | Runs on an 8 GB Mac | yes | tight |
 
-If you want to search a photo of a zebra or a minute of a podcast, use DigUp. If you want your notes,
-docs and source code to be searchable by meaning on a small machine, this is the smaller tool.
+If you want to search a photo of a zebra or a minute of a podcast, use DigUp. If you want your notes, docs and source code to be searchable by meaning on a small machine, this is the smaller tool.
 
 ## How it works
 
@@ -65,14 +62,11 @@ docs and source code to be searchable by meaning on a small machine, this is the
                                               └───────────────────────┘
 ```
 
-One process, one SQLite file per model, and the model is not loaded until you search. About 4,300
-lines of Swift: 1,640 in the core library, the rest in the app, the views and the command line.
+One process, one SQLite file per model, and the model is not loaded until you search. About 4,300 lines of Swift: 1,640 in the core library, the rest in the app, the views and the command line.
 
 ### The three pieces of code that decide whether this works
 
-**Packing sequences into one encode call.** This is why the app is faster than the same model behind
-a server. Eight passages go into one `llama_batch`, each with its own sequence id, and come back as
-eight vectors:
+**Packing sequences into one encode call.** This is why the app is faster than the same model behind a server. Eight passages go into one `llama_batch`, each with its own sequence id, and come back as eight vectors:
 
 ```swift
 var batch = llama_batch_init(Int32(flat.count), 0, Int32(texts.count))
