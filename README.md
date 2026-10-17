@@ -134,6 +134,7 @@ BIN=$(swift build -c release --show-bin-path)/finder-lite
 
 $BIN download-model                  # fetch and verify the weights
 $BIN index ~/Documents ~/code        # incremental, repeatable
+$BIN remove-folder ~/Documents       # stop indexing one folder, forget its files
 $BIN search "why did the deploy fail"
 $BIN stats
 $BIN bench ~/Documents --files 200   # what your machine actually does

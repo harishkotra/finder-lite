@@ -12,6 +12,7 @@ enum CLI {
             switch command {
             case "download-model":  try downloadModel()
             case "index":           try index(rest)
+            case "remove-folder":   try removeFolder(rest)
             case "search":          try search(rest)
             case "stats":           try stats()
             case "bench":           try bench(rest)
@@ -39,6 +40,7 @@ enum CLI {
           finder-lite                     open the app
           finder-lite download-model      fetch the 295 MB text-only EmbeddingGemma 2 weights
           finder-lite index <folder>...   index folders (repeatable, incremental)
+          finder-lite remove-folder <dir> stop indexing a folder and forget its files
           finder-lite search "query"      search the index from the terminal
           finder-lite stats               what is indexed, how big, which model dimension
           finder-lite bench <folder>      measure embedding throughput on your machine
@@ -132,6 +134,34 @@ enum CLI {
         FileHandle.standardError.write(Data("\r\u{1B}[K".utf8))
         let s = store.stats()
         print("index: \(s.files) files, \(s.chunks) chunks, \(ByteCountFormatter.string(fromByteCount: s.dbBytes, countStyle: .file)) at \(store.path)")
+    }
+
+    /// Stops indexing a folder and drops what was indexed under it. Every other folder is left
+    /// alone, and the files themselves are never touched: the index is a cache.
+    static func removeFolder(_ args: [String]) throws {
+        let (_, positional) = parse(args)
+        guard let raw = positional.first else {
+            print("usage: finder-lite remove-folder <folder>")
+            exit(2)
+        }
+        let canonical = FSPath.canonical((raw as NSString).expandingTildeInPath)
+        let store = try makeStore(dim: 256)
+        let indexed = store.folders().map(\.path)
+        guard indexed.contains(canonical) else {
+            print("not indexed: \(canonical)")
+            print("folders currently indexed:")
+            if indexed.isEmpty { print("  (none)") }
+            for path in indexed { print("  \(AppState.abbreviate(path))") }
+            exit(3)
+        }
+        let before = store.stats()
+        try store.removeFolder(canonical)
+        let after = store.stats()
+        print("removed:  \(AppState.abbreviate(canonical))")
+        print("files:    \(before.files) -> \(after.files)")
+        print("chunks:   \(before.chunks) -> \(after.chunks)")
+        print("folders:  \(after.folders.count) still indexed")
+        print("nothing on disk was touched")
     }
 
     static func search(_ args: [String]) throws {

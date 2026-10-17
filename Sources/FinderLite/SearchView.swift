@@ -72,6 +72,17 @@ struct SearchView: View {
             footer
         }
         .onAppear { searchFocused = true }
+        .alert("Remove this folder from the index?",
+               isPresented: Binding(get: { state.pendingRemoval != nil },
+                                    set: { if !$0 { state.cancelRemoval() } }),
+               presenting: state.pendingRemoval) { _ in
+            Button("Remove", role: .destructive) {
+                if let path = state.pendingRemoval { state.removeFolder(path) }
+            }
+            Button("Cancel", role: .cancel) { state.cancelRemoval() }
+        } message: { path in
+            Text("Finder Lite will forget the files it indexed under \(AppState.abbreviate(path)). Nothing on disk is touched, and you can add the folder again later.")
+        }
     }
 
     private var header: some View {
@@ -120,12 +131,12 @@ struct SearchView: View {
         if state.hits.isEmpty {
             VStack(spacing: 8) {
                 Spacer()
-                Image(systemName: state.hasSearched ? "questionmark.circle" : "text.magnifyingglass")
+                Image(systemName: emptyIcon)
                     .font(.system(size: 34))
                     .foregroundStyle(.tertiary)
-                Text(state.hasSearched ? "Nothing matched that." : "Try something you would never find by file name.")
+                Text(emptyHeadline)
                     .foregroundStyle(.secondary)
-                Text("\"the clause about pets\", \"retry a failed call with backoff\", \"what we decided about pricing\"")
+                Text(emptyHint)
                     .font(.callout)
                     .foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)
@@ -145,6 +156,24 @@ struct SearchView: View {
                 }
             }
         }
+    }
+
+    /// With no folders indexed the usual "try describing it" hint is a dead end, so say what to do.
+    private var emptyIcon: String {
+        if state.folders.isEmpty { return "folder.badge.plus" }
+        return state.hasSearched ? "questionmark.circle" : "text.magnifyingglass"
+    }
+
+    private var emptyHeadline: String {
+        if state.folders.isEmpty { return "No folders are indexed yet." }
+        return state.hasSearched ? "Nothing matched that." : "Try something you would never find by file name."
+    }
+
+    private var emptyHint: String {
+        if state.folders.isEmpty {
+            return "Add a folder and press Index now. Finder Lite reads text, Markdown, code and PDFs, and it all stays on this Mac."
+        }
+        return "\"the clause about pets\", \"retry a failed call with backoff\", \"what we decided about pricing\""
     }
 
     private var footer: some View {
@@ -170,7 +199,11 @@ struct SearchView: View {
             if !state.folders.isEmpty {
                 Menu {
                     ForEach(state.folders, id: \.self) { path in
-                        Button(path) { state.revealFolder(path) }
+                        Menu(AppState.abbreviate(path)) {
+                            Button("Reveal in Finder") { state.revealFolder(path) }
+                            Divider()
+                            Button("Remove from index") { state.askToRemoveFolder(path) }
+                        }
                     }
                 } label: {
                     Label("\(state.folders.count) folders", systemImage: "folder")
@@ -178,6 +211,8 @@ struct SearchView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 130)
+                .disabled(state.indexing)
+                .help(state.indexing ? "Pause indexing before changing folders" : "Manage indexed folders")
             }
         }
         .font(.callout)

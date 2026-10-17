@@ -112,12 +112,32 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// A folder waiting on the user's confirmation before its indexed rows are dropped.
+    @Published var pendingRemoval: String?
+
+    func askToRemoveFolder(_ path: String) { pendingRemoval = path }
+
+    func cancelRemoval() { pendingRemoval = nil }
+
+    /// Drops one folder's files and vectors. Every other folder is untouched and the files stay on
+    /// disk: the index is a cache, so adding the folder again rebuilds it from scratch.
     func removeFolder(_ path: String) {
+        pendingRemoval = nil
+        // A run in flight would keep writing rows for a folder that is no longer in the list, so let
+        // it finish or pause first. The UI disables the menu for the same reason.
+        guard !indexing else { return }
         folders.removeAll { $0 == path }
         try? IndexStore(path: Paths.indexFile.path, dim: 256).removeFolder(path)
         Engine.shared.reloadIndex()
         refreshStats()
         refreshEstimate()
+    }
+
+    /// The home prefix shortened to a tilde, which is how the user thinks about their own paths.
+    /// Nonisolated because the CLI formats paths too, and this touches nothing shared.
+    nonisolated static func abbreviate(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
     }
 
     // MARK: - Indexing
