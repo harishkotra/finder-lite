@@ -123,11 +123,18 @@ public final class HotKeyManager {
     @discardableResult
     public func register(_ spec: HotKeySpec) -> String? {
         unregister()
+        // GetApplicationEventTarget is an implicitly unwrapped optional, so a null target would be
+        // handed straight to InstallEventHandler, and that is a crash rather than an error. On a
+        // macOS newer than the one this was built against, checking is the difference between a
+        // reported failure and a process that dies without saying anything.
+        guard let target = GetApplicationEventTarget() else {
+            return "this process has no application event target, so a global shortcut cannot be registered here"
+        }
         HotKeyManager.current = action
 
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
                                       eventKind: UInt32(kEventHotKeyPressed))
-        let installStatus = InstallEventHandler(GetApplicationEventTarget(),
+        let installStatus = InstallEventHandler(target,
                                                { _, _, _ in
                                                    HotKeyManager.current?()
                                                    return noErr
@@ -139,7 +146,7 @@ public final class HotKeyManager {
 
         var hotKeyID = EventHotKeyID(signature: HotKeyManager.signature, id: 1)
         let status = RegisterEventHotKey(spec.keyCode, spec.modifiers, hotKeyID,
-                                         GetApplicationEventTarget(), 0, &ref)
+                                         target, 0, &ref)
         guard status == noErr else {
             // -9868 is eventHotKeyExistsErr, which is what the window server returns when the
             // combination is already owned. The raw status is included because a failure can also

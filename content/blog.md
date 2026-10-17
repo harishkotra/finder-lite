@@ -83,7 +83,7 @@ model, the shortcut, the indexing rules and the startup behaviour all live. The 
 `RegisterEventHotKey` rather than a global event monitor, because a global monitor for key events
 requires Accessibility permission, and asking for that to open a search box is a bad trade.
 
-## Fourteen traps, all of them real
+## Fifteen traps, all of them real
 
 **1. The encoder asserts on batch size.** My first benchmark run died with
 `GGML_ASSERT(cparams.n_ubatch >= n_tokens && "encoder requires n_ubatch >= n_tokens")`. For this
@@ -163,6 +163,19 @@ and the binary segfaulted without printing a single line. The same strings as a 
 Building the array with `append` calls was fine. The debug build never reproduced it. That is the
 second release-only miscompilation in this project, which is why the release binary runs the whole
 self test suite and not just the debug one.
+
+**15. A crash on a machine you cannot test on.** Built and tested on macOS 15.5, reported as crashing
+on macOS 27.0.1: the window appeared, showing the first-run screen, and the process died. No crash
+report the user could find and nothing printed. The fix was not a guess at the cause. The app now
+keeps a launch log, one line per startup step, closed immediately so nothing sits in a buffer waiting
+to be lost, with signal and uncaught exception handlers that append the step and the signal, and the
+previous run's crash line is shown on the first screen. Verified by making it segfault on purpose:
+the next run reported `crash: died during crashtest: about to die on purpose (SIGSEGV)`.
+
+Two details that cost time: a signal handler may not allocate, so the bytes it writes are built
+before the crash and copied with `write`; and a closure that touches anything outside itself cannot
+become the C function pointer that `signal` and `NSSetUncaughtExceptionHandler` require, so both
+handlers are top-level functions.
 
 ## What is in the index
 

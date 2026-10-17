@@ -21,6 +21,10 @@ final class AppState: ObservableObject {
         var isUpToDate: Bool { pending == 0 }
     }
 
+    /// The previous run's crash, if it left one. Shown on the first screen so a user who cannot find
+    /// a crash report can still tell us what happened.
+    var previousCrash: String? { CrashTrace.previousCrash }
+
     @Published var phase: Phase = .needsModel
     @Published var downloadProgress: Double = 0
     @Published var folders: [String] = []
@@ -63,23 +67,37 @@ final class AppState: ObservableObject {
     // MARK: - Lifecycle
 
     func bootstrap() async {
+        CrashTrace.step("bootstrap: engine.apply")
         Engine.shared.apply(settings)
+        CrashTrace.step("bootstrap: open the index")
         Engine.shared.openStoreOnly()
+        CrashTrace.step("bootstrap: read the folder list")
         folders = Engine.shared.folderPaths()
+        CrashTrace.step("bootstrap: work out the phase")
         refreshPhase()
+        CrashTrace.note("phase \(phase), model \(modelState.isInstalled ? "installed" : "missing"), folders \(folders.count)")
         switch modelState {
         case .installed:
+            CrashTrace.step("bootstrap: describe the model")
             Engine.shared.modelDescription { d in
                 Task { @MainActor in self.modelDescription = d }
             }
+            CrashTrace.step("bootstrap: read the counts")
             refreshStats()
+            CrashTrace.step("bootstrap: estimate the work")
             refreshEstimate()
-            if !folders.isEmpty { startIndexing() }
+            if !folders.isEmpty {
+                CrashTrace.step("bootstrap: start indexing")
+                startIndexing()
+            }
         case .missing, .corrupt:
             break
         }
+        CrashTrace.step("bootstrap: set the dock icon behaviour")
         applyAppearance()
+        CrashTrace.step("bootstrap: register the shortcut")
         registerHotKey()
+        CrashTrace.step("bootstrap: done")
     }
 
     var activeModel: EmbeddingModel { ModelRegistry.active(settings) }
@@ -163,8 +181,10 @@ final class AppState: ObservableObject {
         let manager = HotKeyManager { [weak self] in
             Task { @MainActor in self?.onHotKey?() }
         }
+        CrashTrace.step("hotkey: install the handler and register \(spec.display)")
         hotKeyProblem = manager.register(spec)
         hotKeyManager = manager
+        CrashTrace.note("hotkey: \(hotKeyProblem ?? "registered")")
     }
 
     func applyAppearance() {
@@ -172,6 +192,7 @@ final class AppState: ObservableObject {
         // change. The headless smoke test drives this path on purpose.
         guard let app = NSApp else { return }
         app.setActivationPolicy(settings.showDockIcon ? .regular : .accessory)
+        CrashTrace.note("appearance: activation policy \(settings.showDockIcon ? "regular" : "accessory")")
     }
 
     /// SMAppService is the supported way to be a login item on modern macOS. It can refuse an app

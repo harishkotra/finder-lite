@@ -98,22 +98,56 @@ struct MenuBarMenu: View {
     }
 }
 
+/// Says, on the first screen, that the previous run died and where. A user who cannot find a crash
+/// report in a folder can still read this line and pass it on, which is the whole point of it.
+struct CrashBanner: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "exclamationmark.octagon.fill")
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("The last run stopped unexpectedly")
+                    .font(.callout)
+                    .fontWeight(.medium)
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.12)))
+    }
+}
+
 /// The one screen. It shows onboarding until there is a model and at least one folder, then it is
 /// just a search box that also reports what the indexer is doing.
 struct RootView: View {
     @EnvironmentObject private var state: AppState
 
     var body: some View {
-        Group {
-            switch state.phase {
-            case .needsModel, .downloading, .needsFolders:
-                OnboardingView()
-            case .ready:
-                SearchView()
+        VStack(spacing: 0) {
+            if let crash = state.previousCrash {
+                CrashBanner(text: crash)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 16)
+            }
+            Group {
+                switch state.phase {
+                case .needsModel, .downloading, .needsFolders:
+                    OnboardingView()
+                case .ready:
+                    SearchView()
+                }
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
+            CrashTrace.step("window: the main view appeared")
             // The shortcut's job is to bring this window forward, and only a live view can be
             // handed that job.
             state.onHotKey = { showMainWindow() }

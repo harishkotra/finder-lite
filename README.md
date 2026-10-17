@@ -393,6 +393,25 @@ That is the second release-only miscompilation this project has produced, after 
 test suite, not just the debug one, and a command that segfaults with no output at all should be
 suspected of a corrupted count or a dangling buffer before anything else.
 
+**A crash on a machine you cannot test on.** This build was made and tested on macOS 15.5. It was
+reported as crashing on macOS 27.0.1, on an M4: the window appeared, showing the first-run screen,
+and then the process died. No crash report the user could find, nothing printed, nothing to go on.
+Two major versions is a real gap, and no amount of reading the code closes it, because the code that
+dies is the code that talks to the system.
+
+So the app now reports its own death. It keeps a launch log, writes one line per startup step and
+closes the file immediately so nothing sits in a buffer waiting to be lost, installs signal handlers
+and an uncaught exception handler that append the step and the signal, and shows the previous run's
+crash line on the first screen. Verified by making it segfault on purpose: the next run reported
+`crash: died during crashtest: about to die on purpose (SIGSEGV)`, which is the same sentence the
+first screen will show. The lesson generalises: when you cannot run on the machine that fails, ship
+the diagnostic in the artifact rather than asking for a report the user cannot find.
+
+Two details that cost time. A signal handler may not allocate, so the line it writes has to be built
+before the crash and copied with `write`, not formatted in place. And a closure that touches anything
+outside itself cannot be converted to the C function pointer that `signal` and
+`NSSetUncaughtExceptionHandler` want, so both handlers had to be top-level functions.
+
 **What is not indexed, and why.** iCloud placeholders that are not downloaded locally, anything in
 `node_modules`, `.git`, build output, `Library`, or a virtualenv, files over 8 MB, and anything that
 fails a UTF-8 or NUL byte check. A skipped file is recorded with zero chunks so it is not retried on

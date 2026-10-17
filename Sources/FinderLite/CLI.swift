@@ -23,6 +23,8 @@ enum CLI {
             case "selftest":        try selftest()
             case "smoke":           smoke()
             case "pausetest":       pausetest()
+            case "trace":           trace(rest)
+            case "crashtest":       crashtest()
             case "help", "-h", "--help": printHelp()
             default:
                 FileHandle.standardError.write(Data("unknown command: \(command)\n\n".utf8))
@@ -36,6 +38,34 @@ enum CLI {
     }
 
     // MARK: - Commands
+
+    /// Prints the launch log, and the crash the previous run left behind.
+    static func trace(_ args: [String]) {
+        let lines = args.contains("--all") ? 200 : 24
+        if let crash = CrashTrace.previousCrash {
+            print("previous run crashed: \(crash)")
+        } else {
+            print("previous run left no crash line")
+        }
+        print("\nlog: \(CrashTrace.fileURL.path)")
+        guard let text = try? String(contentsOf: CrashTrace.fileURL, encoding: .utf8) else {
+            print("(no log yet)")
+            return
+        }
+        for line in text.split(separator: "\n").suffix(lines) {
+            print("  \(line)")
+        }
+    }
+
+    /// Segfaults on purpose, so the crash trace can be verified rather than assumed. Run it, then
+    /// run `trace`: the crash line and the step it happened in must both be there.
+    static func crashtest() {
+        CrashTrace.step("crashtest: about to die on purpose")
+        print("deliberately crashing now; run 'finder-lite trace' afterwards to see what was recorded")
+        fflush(stdout)
+        let null = UnsafeMutableRawPointer(bitPattern: 0x1)
+        null!.storeBytes(of: UInt8(1), as: UInt8.self)
+    }
 
     static func printHelp() {
         print("""
@@ -55,6 +85,8 @@ enum CLI {
           finder-lite selftest            verify the embedding pipeline against itself
           finder-lite smoke               drive the app's own state machine with no window
           finder-lite pausetest           prove that Pause actually stops a running index
+          finder-lite trace               the launch log, and the crash the last run left
+          finder-lite crashtest           die on purpose, to verify the crash trace works
 
         Options
           --dim N        vector dimension: 768, 512, 256 (default) or 128
