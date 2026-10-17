@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Swift / SwiftPM
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+Package.resolved
+DerivedData/
+*.dSYM
+*.o
+*.a
+
+# Build output
+dist/
+build/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local experiments
+scratch/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Model weights are downloaded by the app, never committed
+*.gguf

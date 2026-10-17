@@ -1,0 +1,296 @@
+# Finder Lite
+
+Search your Mac by what is inside the file, not what the file is called. Text, Markdown, code and
+PDFs. Everything runs on your machine, offline, with a 295 MB model instead of an 865 MB one.
+
+[**Built By Harish Kotra**](https://harishkotra.me)
+
+[Checkout my other builds](https://dailybuild.xyz)
+
+---
+
+## The problem this solves
+
+Spotlight matches names and indexed words. It cannot help when you remember the idea and not the
+filename. "the clause about pets", "the retry logic we wrote for 429s", "where we decided against the
+annual plan" are all searches Spotlight will lose.
+
+A local embedding model fixes exactly that. `Finder Lite` embeds every chunk of text it can read,
+stores the vectors in one SQLite file, and ranks your files by meaning at query time. No account, no
+cloud call, no telemetry. The network is used once, to download the model.
+
+## What makes this one different
+
+There are already good apps in this lane. `DigUp` (4.3k stars, MIT) does local multimodal search over
+photos, audio, video and PDFs with the full 740M EmbeddingGemma 2 build and an 865 MB download.
+`Omni` is a serious native app with a 2.7M file index and an arXiv paper. Google ships its own
+experimental Foresight app.
+
+Finder Lite is deliberately the small one:
+
+| | Finder Lite | Multimodal builds |
+| --- | --- | --- |
+| Model download | **295 MB** | 865 MB and up |
+| Reads | text, Markdown, code, PDF text | plus images, audio, video, OCR |
+| Stored vector | 256d (Matryoshka truncation) | 768d |
+| RAM while idle | none, the model is not loaded | varies |
+| Runs on an 8 GB Mac | yes | tight |
+
+If you want to search a photo of a zebra or a minute of a podcast, use DigUp. If you want your notes,
+docs and source code to be searchable by meaning on a small machine, this is the smaller tool.
+
+## How it works
+
+```
+        first run                                    every search
+  ┌──────────────────┐                        ┌──────────────────────┐
+  │ download 295 MB  │                        │ type a sentence      │
+  │ verify sha256    │                        │ embed the query      │
+  └────────┬─────────┘                        │ 1 x 768 -> 256d      │
+           │                                  └──────────┬───────────┘
+  ┌────────▼─────────┐    ┌──────────────┐               │
+  │ pick folders     │    │ llama.cpp    │               │
+  │ (NSOpenPanel)    │    │ Metal, 8 seqs│               │
+  └────────┬─────────┘    │ per encode   │               │
+           │              └──────┬───────┘               │
+  ┌────────▼─────────────────────▼────────┐              │
+  │ walk + extract + chunk + embed         │              │
+  │ incremental: mtime + size decide       │              │
+  └────────┬───────────────────────────────┘              │
+           │                                              │
+  ┌────────▼───────────────────────────────┐   ┌──────────▼───────────┐
+  │ index.sqlite3                          │   │ cosine over every    │
+  │  folders / files / chunks(text + vec)  │──▶│ chunk, vDSP, top-k   │
+  └────────────────────────────────────────┘   └──────────┬───────────┘
+                                                          │
+                                              ┌───────────▼───────────┐
+                                              │ best chunk per file   │
+                                              │ + small name boost    │
+                                              └───────────────────────┘
+```
+
+One process, one SQLite file, one 295 MB model. The whole thing is about 2,150 lines of Swift,
+including the command line.
+
+## Measured on real hardware
+
+Apple M2 mini, 8 GB RAM, macOS 15.5, llama.cpp b11706 with Metal, `embeddinggemma-2-Q8_0.gguf`
+(295.5 MB), 256d stored vectors, 8 sequences per encode call.
+
+```
+$ finder-lite bench ~/.hermes/skills --files 100
+model: EmbeddingGemma 2 | 768d native -> 256d stored | mean pooled, non-causal | batch 8
+files: 100, chunks: 627
+embedding: 13.3 chunks/s, 2.12 files/s
+projection: 1,000 files ~= 8m, 10,000 files ~= 1.3h
+```
+
+| What | Number |
+| --- | --- |
+| Embedding throughput | 13.3 chunks/s, 2.12 files/s |
+| Encoder throughput (llama-bench, pp512) | 4,145 tokens/s on Metal |
+| 1,000 files, first pass | about 8 minutes |
+| 10,000 files, first pass | about 1.3 hours |
+| 5,000 files, second pass | seconds, unchanged files are skipped |
+| Query time | 1 embedding plus one dot product pass |
+| Stored vector | 256 x 4 bytes = 1 KB per chunk |
+
+The same model through `llama-server` measured 9.8 chunks/s. Packing 8 sequences into one encode call
+is why the app is faster than its own server path.
+
+## Install
+
+There is no signed or notarised binary, on purpose. This is an open source project you build
+yourself, so nothing is hidden behind an installer.
+
+Requirements: Apple Silicon, macOS 14 or later, Xcode Command Line Tools (`xcode-select --install`).
+
+```bash
+git clone https://github.com/harishkotra/finder-lite
+cd finder-lite
+./build.sh                 # builds, assembles dist/Finder Lite.app, ad-hoc signs it
+open "dist/Finder Lite.app"
+```
+
+First run does three things, in this order:
+
+1. Offers the 295.5 MB model download. It is verified against a SHA-256 before it is kept.
+2. Asks which folders to index. Nothing outside them is ever read.
+3. Indexes them, with a progress bar, a rate and an estimate. Search works the whole time.
+
+If you move the app to another Mac and macOS blocks it, either right-click the app and choose Open,
+or clear the quarantine flag:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Finder Lite.app"
+```
+
+## Command line
+
+The app and the CLI are the same binary. Everything below works without the GUI.
+
+```bash
+BIN=$(swift build -c release --show-bin-path)/finder-lite
+
+$BIN download-model                  # fetch and verify the weights
+$BIN index ~/Documents ~/code        # incremental, repeatable
+$BIN search "why did the deploy fail"
+$BIN stats
+$BIN bench ~/Documents --files 200   # what your machine actually does
+$BIN selftest                        # verify the pipeline against itself
+$BIN smoke                           # drive the app's state machine with no window
+```
+
+Useful flags: `--dim 768|512|256|128`, `--limit N`, `--files N`, `--cpu`.
+
+The index lives at `~/Library/Application Support/FinderLite/index.sqlite3`, the model next to it in
+`models/`. Delete that folder and you are back to a clean slate.
+
+## Verification
+
+Every claim above is checkable on your own machine. These are the checks the project ships with.
+
+**1. The embedding pipeline agrees with itself.**
+
+```bash
+$BIN selftest
+model: EmbeddingGemma 2 | 768d native -> 256d stored | mean pooled, non-causal | batch 8
+single vs packed embeddings: max |1 - cosine| = 0.000001  PASS
+  score 0.852  The deploy failed because the database migration had not b
+  score 0.631  My neighbour's dog barks at the postman every morning at s
+  score 0.695  Retry the upload with exponential backoff when the API ret
+semantic ranking: PASS
+```
+
+It embeds three passages twice, once one at a time and once packed into a single batched encode
+call, and requires them to agree to 1e-3. Then it asks "why did the deployment break" and requires
+the deployment passage to beat the dog.
+
+**2. Search finds meaning, not keywords.**
+
+```bash
+$BIN index ~/.hermes/skills
+$BIN search "how do I stop a monitor from alerting unless a value changes"
+```
+
+No file in that corpus is called "monitor" or "alerting". The top hit is the skill about silent
+cron watchdogs, matched on the idea.
+
+**3. The second run does nothing.**
+
+```bash
+$BIN index ~/.hermes/skills      # again
+already up to date, nothing changed
+```
+
+**4. The model is the model.**
+
+```bash
+shasum -a 256 ~/Library/Application\ Support/FinderLite/models/embeddinggemma-2-Q8_0.gguf
+# 2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135
+```
+
+**5. The app's own state machine, with no window.**
+
+The window is not the interesting part, the decisions behind it are. `smoke` runs the exact
+`AppState` the UI uses and prints what the app would do.
+
+```bash
+$BIN smoke            # on a working install
+phase:     ready
+folders:   /Users/shk/.hermes/skills
+index:     2,099 files, 12,459 chunks, 256d, 45.5 MB
+model:     EmbeddingGemma 2 | 768d native -> 256d stored | mean pooled, non-causal | batch 8
+search:    "how do I write a changelog humans will read"
+results:   30 in 577 ms
+  0.914  SKILL.md
+app state machine: PASS
+```
+
+Point `FINDERLITE_HOME` at an empty folder and it reports `needsModel`, which is the first-run
+screen. Add only the model and it reports `needsFolders`, which is the second one. That is how the
+onboarding branches are tested without a GUI session.
+
+## Design notes, or the traps that cost time
+
+**The encoder asserts on batch size.** `llama.cpp` aborts with
+`encoder requires n_ubatch >= n_tokens` if any single call carries more tokens than the ubatch. The
+context, batch and ubatch are all sized from `maxTokens x batchSeqs` so this cannot happen. Chunks are
+1200 characters, roughly 350 tokens, and the tokenizer shrinks any input that still overflows.
+
+**The output width is not the hidden width.** `llama_model_n_embd` returns 512 for this model, which
+is the hidden size. The usable embedding is 768, from `llama_model_n_embd_out`. Reading the wrong one
+returns a truncated vector with no error at all. This is the single easiest way to silently degrade
+the index.
+
+**This model is not causal.** It is mean pooled and non-causal, so it is an encoder in practice.
+`llama_decode` silently routes to `llama_encode` for it, which is why the app calls `llama_decode`
+and still gets correct embeddings. The `selftest` command is what proves that.
+
+**Matryoshka truncation is free until it is not.** 768 to 256 dimensions costs almost nothing in
+quality and cuts vector storage by 3x. 128 dimensions is a real loss, so it is offered but not the
+default.
+
+**llama.cpp logs everything.** It dumps every tensor on load. A log callback drops INFO and DEBUG,
+keeps warnings, and filters the one expected warning that fires once per encode call.
+
+**Metal compiles shaders on first use.** The first ever run on a machine spends up to about 80 seconds
+compiling the embedded Metal library, then the system caches it and startup is a fraction of a
+second. Do not mistake it for a hang.
+
+**Two models cannot share an index.** The dimension is recorded in the database and mixing is
+refused, because silently comparing a 256d query against 768d vectors is worse than an error.
+
+**ggml asserts on the way out.** Its Metal device registry is a C++ static, and it requires zero
+references when the process tears down. Anything still holding a model at exit aborts with
+`ggml_metal_device_free`, which means the app can crash *while quitting*, after all the work is
+done. The engine releases the model explicitly before termination, and the CLI does the same before
+`exit()`. Nothing to do with `llama_backend_free`, which was the first guess and the wrong one.
+
+**What is not indexed, and why.** iCloud placeholders that are not downloaded locally, anything in
+`node_modules`, `.git`, build output, `Library`, or a virtualenv, files over 8 MB, and anything that
+fails a UTF-8 or NUL byte check. A skipped file is recorded with zero chunks so it is not retried on
+every run.
+
+## Scope
+
+Deliberately out of scope: OCR and screenshots, audio and video, images, DOCX, a global hotkey,
+notarised distribution, and any form of network access after the model download. Each of those is a
+good idea and none of them is needed to answer "where is the file about the thing I remember".
+
+## Contributing
+
+The parts worth your time, roughly in order of value:
+
+1. **Hybrid ranking.** A small BM25 or FTS5 pass next to the vectors, so invoice numbers and error
+   codes hit exactly as typed. The table already stores chunk text.
+2. **Incremental watching.** An FSEvents listener so new and changed files are picked up without
+   pressing Index now.
+3. **DOCX and RTF.** Both are zipped XML, both are common, neither is hard.
+4. **A menu bar item and a global hotkey.** `RegisterEventHotKey` needs no extra permission.
+5. **Index compaction.** Vectors for deleted files are removed, but the file does not shrink.
+
+Before opening a pull request: `swift build`, `$BIN selftest`, and `$BIN bench` on your machine. If
+you change the embedding path, `selftest` must still pass, because that is the only thing standing
+between you and a silently worse index.
+
+## Troubleshooting
+
+**"model not installed"** Run `finder-lite download-model`, or start the app and accept the download.
+
+**Indexing feels slow on the first pass.** It is the first pass. 10,000 files is about 1.3 hours on
+an M2 with 8 GB. Pause it, search what is already there, and let it finish later.
+
+**Nothing is found.** Check `finder-lite stats`. If chunks are 0, the folders you picked hold no
+supported text files.
+
+**The app will not open.** It is not signed. Right-click, Open, then Open again, or clear the
+quarantine attribute as shown above.
+
+**Search results feel shallow.** Your files are probably fine and your queries are probably
+keywords. Try describing the document instead of naming it.
+
+## Licence
+
+MIT, see `LICENSE`. Bundles llama.cpp (MIT). The EmbeddingGemma 2 weights are Apache 2.0 by Google
+DeepMind and are downloaded by the app, never redistributed here.
