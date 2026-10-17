@@ -34,31 +34,31 @@ struct OnboardingView: View {
     private var modelCard: some View {
         Card(title: "1. The search model", done: modelReady) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(ModelSpec.displayName)
+                Text(state.activeModel.displayName)
                     .font(.headline)
                 HStack(spacing: 16) {
-                    Label(ModelSpec.humanSize, systemImage: "arrow.down.circle")
-                    Label("Apache 2.0", systemImage: "checkmark.seal")
+                    Label(state.activeModel.humanSize, systemImage: "arrow.down.circle")
+                    Label(state.activeModel.licence, systemImage: "checkmark.seal")
                     Label("text, markdown, code, PDFs", systemImage: "doc.text")
                 }
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
-                Text("Text and code only. No OCR, no audio, no video, so the download is a third of the size of the multimodal build. It is fetched once, from Hugging Face, and verified against a checksum.")
+                Text("Text and code only. No OCR, no audio, no video, so the download is a third of the size of the multimodal build. It is fetched once, from Hugging Face, and verified against a checksum. Other models are available in Settings.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 switch state.phase {
                 case .needsModel:
-                    Button("Download \(ModelSpec.humanSize) model") { state.downloadModel() }
+                    Button("Download \(state.activeModel.humanSize) model") { state.downloadModel() }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                 case .downloading:
                     VStack(alignment: .leading, spacing: 6) {
                         ProgressView(value: state.downloadProgress)
                             .frame(maxWidth: 360)
-                        Text("\(Int(state.downloadProgress * 100))% of \(ModelSpec.humanSize)")
+                        Text("\(Int(state.downloadProgress * 100))% of \(state.activeModel.humanSize)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -136,8 +136,7 @@ struct OnboardingView: View {
     }
 
     private var modelReady: Bool {
-        if case .installed = ModelDownloader.state() { return true }
-        return false
+        state.modelState.isInstalled
     }
 }
 

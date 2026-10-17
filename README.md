@@ -69,8 +69,8 @@ docs and source code to be searchable by meaning on a small machine, this is the
                                               └───────────────────────┘
 ```
 
-One process, one SQLite file, one 295 MB model. The whole thing is about 2,150 lines of Swift,
-including the command line.
+One process, one SQLite file per model, and the model is not loaded until you search. The whole thing
+is about 3,100 lines of Swift, including the command line.
 
 ## Measured on real hardware
 
@@ -114,7 +114,7 @@ open "dist/Finder Lite.app"
 
 First run does three things, in this order:
 
-1. Offers the 295.5 MB model download. It is verified against a SHA-256 before it is kept.
+1. Offers the model download. It is verified against a SHA-256 before it is kept.
 2. Asks which folders to index. Nothing outside them is ever read.
 3. Indexes them, with a progress bar, a rate and an estimate. Search works the whole time.
 
@@ -125,6 +125,64 @@ or clear the quarantine flag:
 xattr -dr com.apple.quarantine "/Applications/Finder Lite.app"
 ```
 
+## Settings
+
+Everything lives in one JSON file, `~/Library/Application Support/FinderLite/settings.json`, which
+the app and the command line both read. Change it in either place and the other sees it immediately.
+
+**Model.** Which embedding model to use. Three are built in, plus any GGUF file you already have.
+
+**Search.** How many results to show.
+
+**Indexing.** Skip hidden files. Skip files larger than N MB. A list of folder names never to walk
+into (`node_modules`, `.git`, `Library` and so on, editable). How many dimensions to store. Index now,
+or clear the index.
+
+**Shortcut.** Turn the global shortcut on or off, and record a new one by pressing the keys. Uses no
+special permission, so there is nothing to grant.
+
+**General.** Open at login. Show the menu bar icon. Show the Dock icon. The folder list, with Remove
+for each one.
+
+## Menu bar and the global shortcut
+
+The app can live in the menu bar: a magnifying glass that reports what is indexed, offers Index now
+or Pause, and has Settings and Quit. Turn off the Dock icon in Settings and it becomes a menu bar app
+properly, which is how a search tool should behave.
+
+The global shortcut (default `cmd+shift+space`) brings the window forward from anywhere. It is
+registered with Carbon's `RegisterEventHotKey` rather than an `NSEvent` global monitor, because a
+global monitor for key events requires the user to grant Accessibility permission, and asking for
+that to open a search box is a bad trade. If the combination is already owned by another app, the
+Settings tab says so with the raw status code rather than silently doing nothing.
+
+## Models
+
+EmbeddingGemma 2 is the default, and the app is built around it. The other two exist so nobody has to
+take that on faith. Each is a real download with a hash that was checked against the file:
+
+| Model | Download | Native dim | Pooling | Licence |
+| --- | --- | --- | --- | --- |
+| EmbeddingGemma 2 (Q8_0) | 295.5 MB | 768 | mean | Apache 2.0 |
+| Nomic Embed Text v1.5 (Q8_0) | 139.4 MB | 768 | mean | Apache 2.0 |
+| BGE small English v1.5 (f16) | 64.2 MB | 384 | cls | MIT |
+| Custom GGUF | your file | read at load | mean | yours |
+
+Two things about this are easy to get wrong, so both are explicit in the code:
+
+**A prompt format belongs to the model, not to the app.** EmbeddingGemma 2 wants
+`title: ... | text: ...` on documents and `task: search result | query: ...` on queries. Nomic wants
+`search_document:` and `search_query:`. BGE wants an instruction on the query only. Using the wrong
+one measurably hurts ranking, so the format travels with the model.
+
+**Each model keeps its own index.** Vectors from different models are not comparable, and searching
+across two of them would return confident nonsense. So `index.sqlite3` belongs to the default model
+and every other model gets `index-<id>.sqlite3`. Switching back to a model you already indexed does
+not cost you another first pass.
+
+Verified: 40 files indexed under EmbeddingGemma 2, switched to BGE which correctly reported an empty
+index, indexed that separately, switched back and found the original 40 files still there.
+
 ## Command line
 
 The app and the CLI are the same binary. Everything below works without the GUI.
@@ -133,14 +191,27 @@ The app and the CLI are the same binary. Everything below works without the GUI.
 BIN=$(swift build -c release --show-bin-path)/finder-lite
 
 $BIN download-model                  # fetch and verify the weights
+$BIN models                          # the models, and what is installed
+$BIN settings                        # show settings, or: settings set <key> <value>
 $BIN index ~/Documents ~/code        # incremental, repeatable
 $BIN remove-folder ~/Documents       # stop indexing one folder, forget its files
+$BIN clear-index                     # forget every file, keep the folder list
 $BIN search "why did the deploy fail"
 $BIN stats
 $BIN bench ~/Documents --files 200   # what your machine actually does
+$BIN hotkeytest                      # check a shortcut parses (--register to try it)
 $BIN selftest                        # verify the pipeline against itself
 $BIN smoke                           # drive the app's state machine with no window
 $BIN pausetest                       # prove that Pause actually stops a running index
+```
+
+Switching model from the terminal:
+
+```bash
+$BIN settings set model bge-small-en-v1.5
+$BIN settings set custom-model ~/models/some-embedder.gguf
+$BIN settings set hotkey ctrl+opt+space
+$BIN settings set excludes "node_modules,Library,.git"
 ```
 
 Useful flags: `--dim 768|512|256|128`, `--limit N`, `--files N`, `--stop-after N` (index for at most
@@ -289,6 +360,38 @@ unknown is indistinguishable from a hang. The app walks the folders, counts what
 says so before the user commits, using this machine's measured rate from a previous run rather than
 a guess. It also refuses to claim more precision than it has: before the first pass it says the rate
 is a default.
+
+**A struct named after something SwiftUI already owns.** The settings type was called `Settings`,
+which is also a SwiftUI scene. Nothing failed to compile in an obvious way: `state.settings` resolved
+to the *type* rather than the property, and the fallout was about forty errors complaining that
+Bindings could not be converted to Bool. Renaming it to `AppSettings` fixed all of them at once. If a
+dozen unrelated type errors appear in one file, suspect a name collision before suspecting the code.
+
+**Two code paths, one set of rules.** The app honoured the indexing settings and the command line
+quietly used the defaults, so `skip hidden files` and the exclude list did nothing from a terminal.
+Both now build the same `WalkOptions` from the same settings file. Caught by indexing a fixture with
+a hidden file, a `node_modules` file and a 1.3 MB file and counting what landed, under two different
+settings.
+
+**`NSApp` is nil outside a GUI process.** The headless smoke test crashed on the line that sets the
+activation policy. Anything that touches the application object is now guarded, which is also what
+makes the same binary usable as a CLI.
+
+**`attributesOfItem` reports a symlink's own size.** A model symlinked from an external drive read as
+a broken download, because the size check compared the length of the link against the expected weight
+size. Resolving the path first fixes it, and symlinking a 300 MB model is a reasonable thing to do.
+
+**An array literal that lied only in the release build.** This one is the strangest bug in the
+project. `var toTry: [String] = specs; if toTry.isEmpty { toTry = ["a", "b", "c", "d", "e", "f"] }`
+produced an array whose `count` was **17** in the optimised build. The first six elements were
+correct, so the loop ran off the end into garbage and the release binary segfaulted with no output at
+all. The same six strings as a `let` literal were fine, and building the array with `append` calls was
+fine. The debug build never reproduced it once.
+
+That is the second release-only miscompilation this project has produced, after the
+`llama_batch_get_one` buffer. The rule that follows from it: the release binary runs the whole self
+test suite, not just the debug one, and a command that segfaults with no output at all should be
+suspected of a corrupted count or a dangling buffer before anything else.
 
 **What is not indexed, and why.** iCloud placeholders that are not downloaded locally, anything in
 `node_modules`, `.git`, build output, `Library`, or a virtualenv, files over 8 MB, and anything that

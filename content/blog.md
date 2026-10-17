@@ -58,7 +58,32 @@ guess. Indexing runs on a background queue, it can be paused and resumed, and se
 whatever is already indexed. A first run that blocks the app for an hour is a first run nobody
 completes.
 
-## Nine traps, all of them real
+## What it can run on, and what it can run as
+
+The obvious next question was "can I use a different model", and the honest answer needed care. Two
+things are easy to get wrong. The first is that each of these models wants its text wrapped a
+specific way: EmbeddingGemma 2 wants `title: ... | text: ...` and `task: search result | query: ...`,
+Nomic wants `search_document:` and `search_query:`, BGE wants an instruction on the query only. Use
+the wrong one and ranking gets measurably worse, silently. So the prompt format belongs to the model,
+not to the app.
+
+The second is that vectors from two different models are not comparable. Searching across a mixture
+would return confident nonsense, so each model gets its own index file. Switching back to a model you
+already indexed does not cost you another first pass. I checked that by indexing 40 files under
+EmbeddingGemma 2, switching to BGE (which correctly showed an empty index), indexing that separately,
+then switching back and finding the original 40 files still there.
+
+EmbeddingGemma 2 stays the default. Nomic and BGE are in there so the choice is real, and both were
+downloaded, hashed and checked against the same ranking test before being listed. You can also point
+it at any GGUF you already have.
+
+It also grew up as an app: a menu bar item that reports what is indexed and can pause or start a run,
+a global shortcut that brings the window forward from anywhere, and a Settings window where the
+model, the shortcut, the indexing rules and the startup behaviour all live. The shortcut uses Carbon's
+`RegisterEventHotKey` rather than a global event monitor, because a global monitor for key events
+requires Accessibility permission, and asking for that to open a search box is a bad trade.
+
+## Fourteen traps, all of them real
 
 **1. The encoder asserts on batch size.** My first benchmark run died with
 `GGML_ASSERT(cparams.n_ubatch >= n_tokens && "encoder requires n_ubatch >= n_tokens")`. For this
@@ -111,6 +136,33 @@ as `/var/...` produces files stored as `/private/var/...`. Removing that folder 
 because the prefix comparison never lined up, and its rows stayed in the index forever. Found by
 checking the row count before and after a test that removes a folder. Every path now goes through
 one canonical helper on the way in and on the way out.
+
+**10. A struct named after something SwiftUI already owns.** I called the settings type `Settings`,
+which is also a SwiftUI scene. Nothing failed in an obvious way. `state.settings` resolved to the type
+rather than the property, and the fallout was about forty errors saying Bindings could not be
+converted to Bool. Renaming it to `AppSettings` fixed every one of them at once. If a dozen unrelated
+type errors appear together, suspect a name collision before you suspect your logic.
+
+**11. Two code paths, one set of rules.** The app honoured the indexing settings and the command line
+quietly used the defaults, so "skip hidden files" and the exclude list did nothing from a terminal.
+Caught by indexing a fixture with a hidden file, a `node_modules` file and a 1.3 MB file and counting
+what landed under two different settings. Both paths now build the same options from the same file.
+
+**12. `NSApp` is nil outside a GUI process.** The headless smoke test crashed on the line that sets
+the activation policy. Anything touching the application object is now guarded, which is also what
+lets the same binary work as a CLI.
+
+**13. `attributesOfItem` reports a symlink's own size.** A model symlinked from an external drive read
+as a broken download, because the size check compared the length of the link against the expected
+weight size. Symlinking a 300 MB model is a reasonable thing to do, so the path is resolved first.
+
+**14. An array literal that lied, but only in the release build.** The strangest one. Six strings
+assigned to an existing array variable inside an `if` branch produced an array whose `count` was 17
+in the optimised build. The first six elements were correct, so the loop ran off the end into garbage
+and the binary segfaulted without printing a single line. The same strings as a `let` were fine.
+Building the array with `append` calls was fine. The debug build never reproduced it. That is the
+second release-only miscompilation in this project, which is why the release binary runs the whole
+self test suite and not just the debug one.
 
 ## What is in the index
 

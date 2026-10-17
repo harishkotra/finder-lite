@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import FinderLiteCore
+import ServiceManagement
 import SwiftUI
 
 @MainActor
@@ -37,14 +38,37 @@ final class AppState: ObservableObject {
     @Published var modelDescription = ""
     @Published var hasSearched = false
 
-    private let downloader = ModelDownloader()
+    /// AppSettings are the single source of truth for the model, the search scope and how the app
+    /// behaves. They are persisted on every change, so the CLI sees the same thing immediately.
+    @Published var settings: AppSettings = .default
+
+    /// Non-nil when the global shortcut could not be registered, which is worth telling the user
+    /// rather than silently not working.
+    @Published var hotKeyProblem: String?
+
+    /// Called when the global shortcut fires. Set by the app to bring the window forward.
+    var onHotKey: (() -> Void)?
+    private var hotKeyManager: HotKeyManager?
+
+    /// A folder waiting on the user's confirmation before its indexed rows are dropped.
+    @Published var pendingRemoval: String?
+
+    private var downloader: ModelDownloader?
+
+    init() {
+        settings = SettingsStore.load()
+        Engine.shared.apply(settings)
+    }
+
+    // MARK: - Lifecycle
 
     func bootstrap() async {
+        Engine.shared.apply(settings)
         Engine.shared.openStoreOnly()
         folders = Engine.shared.folderPaths()
-        switch ModelDownloader.state() {
+        refreshPhase()
+        switch modelState {
         case .installed:
-            phase = folders.isEmpty ? .needsFolders : .ready
             Engine.shared.modelDescription { d in
                 Task { @MainActor in self.modelDescription = d }
             }
@@ -52,7 +76,22 @@ final class AppState: ObservableObject {
             refreshEstimate()
             if !folders.isEmpty { startIndexing() }
         case .missing, .corrupt:
-            phase = .needsModel
+            break
+        }
+        applyAppearance()
+        registerHotKey()
+    }
+
+    var activeModel: EmbeddingModel { ModelRegistry.active(settings) }
+
+    var modelState: ModelState {
+        ModelDownloader.state(for: activeModel, customPath: settings.customModelPath)
+    }
+
+    func refreshPhase() {
+        switch modelState {
+        case .installed: phase = folders.isEmpty ? .needsFolders : .ready
+        case .missing, .corrupt: phase = .needsModel
         }
     }
 
@@ -72,9 +111,94 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - AppSettings
+
+    /// One place where a settings change is sanitised, saved, pushed into the engine, and reflected
+    /// in the UI. Anything that changes the model or the dimension invalidates the loaded index, so
+    /// those also refresh the counts.
+    func update(_ mutate: (inout AppSettings) -> Void) {
+        var next = settings
+        mutate(&next)
+        next = next.sanitised()
+        let before = settings
+        settings = next
+        SettingsStore.save(next)
+        Engine.shared.apply(next)
+
+        if before.modelID != next.modelID || before.customModelPath != next.customModelPath {
+            // A different model means a different index file and a different vector space, so the
+            // counts and the estimate both belong to the new one.
+            refreshPhase()
+            refreshStats()
+            refreshEstimate()
+            modelDescription = ""
+            if case .installed = modelState {
+                Engine.shared.modelDescription { d in
+                    Task { @MainActor in self.modelDescription = d }
+                }
+            }
+        } else if before.dim != next.dim || before.skipHiddenFiles != next.skipHiddenFiles
+                    || before.maxFileSizeMB != next.maxFileSizeMB
+                    || before.excludePatterns != next.excludePatterns {
+            refreshEstimate()
+        }
+        if before.showDockIcon != next.showDockIcon { applyAppearance() }
+        if before.launchAtLogin != next.launchAtLogin { applyLaunchAtLogin(next.launchAtLogin) }
+        if before.hotkey != next.hotkey || before.hotkeyEnabled != next.hotkeyEnabled { registerHotKey() }
+    }
+
+    /// Registers the shortcut system-wide. Failure is reported rather than swallowed: the usual
+    /// cause is another app already owning the combination.
+    func registerHotKey() {
+        hotKeyManager?.unregister()
+        hotKeyManager = nil
+        hotKeyProblem = nil
+        // Carbon registers against the application event target, which only exists in the GUI build.
+        guard NSApp != nil else { return }
+        guard settings.hotkeyEnabled else { return }
+        guard let spec = HotKeySpec.parse(settings.hotkey) else {
+            hotKeyProblem = "\"\(settings.hotkey)\" is not a shortcut I can use. Try cmd+shift+space."
+            return
+        }
+        let manager = HotKeyManager { [weak self] in
+            Task { @MainActor in self?.onHotKey?() }
+        }
+        hotKeyProblem = manager.register(spec)
+        hotKeyManager = manager
+    }
+
+    func applyAppearance() {
+        // NSApp is nil when the same code runs in the command line build, where there is no GUI to
+        // change. The headless smoke test drives this path on purpose.
+        guard let app = NSApp else { return }
+        app.setActivationPolicy(settings.showDockIcon ? .regular : .accessory)
+    }
+
+    /// SMAppService is the supported way to be a login item on modern macOS. It can refuse an app
+    /// that is not signed or not in /Applications, and when it refuses, the setting goes back to
+    /// off rather than claiming to be on.
+    private func applyLaunchAtLogin(_ on: Bool) {
+        do {
+            if on {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            var s = settings
+            s.launchAtLogin = false
+            settings = s
+            SettingsStore.save(s)
+            errorMessage = "Could not \(on ? "add" : "remove") the login item: \(error.localizedDescription). Moving Finder Lite to /Applications usually fixes this."
+        }
+    }
+
     // MARK: - Model
 
     func downloadModel() {
+        let model = activeModel
+        let downloader = ModelDownloader(model: model, customPath: settings.customModelPath)
+        self.downloader = downloader
         phase = .downloading
         downloadProgress = 0
         downloader.download(progress: { fraction in
@@ -83,10 +207,12 @@ final class AppState: ObservableObject {
             Task { @MainActor in
                 switch result {
                 case .success:
-                    self.phase = self.folders.isEmpty ? .needsFolders : .ready
+                    self.refreshPhase()
                     Engine.shared.modelDescription { d in
                         Task { @MainActor in self.modelDescription = d }
                     }
+                    self.refreshStats()
+                    self.refreshEstimate()
                 case .failure(let error):
                     self.errorMessage = "Download failed: \(error)"
                     self.phase = .needsModel
@@ -107,13 +233,10 @@ final class AppState: ObservableObject {
         if panel.runModal() == .OK {
             let chosen = panel.urls.map(\.path)
             folders = Array(Set(folders + chosen)).sorted()
-            if case .installed = ModelDownloader.state(), phase == .needsFolders { phase = .ready }
+            refreshPhase()
             refreshEstimate()
         }
     }
-
-    /// A folder waiting on the user's confirmation before its indexed rows are dropped.
-    @Published var pendingRemoval: String?
 
     func askToRemoveFolder(_ path: String) { pendingRemoval = path }
 
@@ -127,10 +250,23 @@ final class AppState: ObservableObject {
         // it finish or pause first. The UI disables the menu for the same reason.
         guard !indexing else { return }
         folders.removeAll { $0 == path }
-        try? IndexStore(path: Paths.indexFile.path, dim: 256).removeFolder(path)
+        try? IndexStore(path: Engine.shared.indexURL.path, dim: settings.dim).removeFolder(path)
         Engine.shared.reloadIndex()
         refreshStats()
         refreshEstimate()
+    }
+
+    /// Empties the current model's index without touching the folder list.
+    func clearIndex() {
+        guard !indexing else { return }
+        Engine.shared.clearIndex { error in
+            Task { @MainActor in
+                if let error { self.errorMessage = "Could not clear the index: \(error)" }
+                self.paused = false
+                self.refreshStats()
+                self.refreshEstimate()
+            }
+        }
     }
 
     /// The home prefix shortened to a tilde, which is how the user thinks about their own paths.
@@ -202,7 +338,7 @@ final class AppState: ObservableObject {
         searching = true
         hasSearched = true
         let started = Date()
-        Engine.shared.search(query: q, limit: 30) { result in
+        Engine.shared.search(query: q, limit: settings.resultsPerSearch) { result in
             Task { @MainActor in
                 self.searching = false
                 self.searchMilliseconds = Date().timeIntervalSince(started) * 1000
@@ -226,5 +362,13 @@ final class AppState: ObservableObject {
         guard let s = stats else { return "no index yet" }
         let size = ByteCountFormatter.string(fromByteCount: s.dbBytes, countStyle: .file)
         return "\(s.files.formatted()) files, \(s.chunks.formatted()) chunks, \(s.dim)d, \(size)"
+    }
+
+    /// A one line summary for the menu bar item.
+    var menuBarSummary: String {
+        guard let s = stats else { return "Nothing indexed yet" }
+        if indexing { return "Indexing, \(s.files.formatted()) files so far" }
+        if paused { return "Indexing paused at \(s.files.formatted()) files" }
+        return "\(s.files.formatted()) files searchable"
     }
 }

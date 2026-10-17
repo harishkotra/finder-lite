@@ -44,6 +44,10 @@ public final class Embedder {
     private let vocab: OpaquePointer
     private let isEncoder: Bool
 
+    public let spec: EmbeddingModel
+    /// The instruction format this model was trained with. It travels with the model because the
+    /// vectors in the index were produced with it.
+    public let prompt: PromptFormat
     public let nativeDim: Int
     public let dim: Int
     public let maxTokens: Int
@@ -55,12 +59,14 @@ public final class Embedder {
     public private(set) var singleCalls = 0
 
     /// - Parameters:
-    ///   - dim: 768 (native), 512, 256, or 128. 256 is the recommended default.
+    ///   - spec: which model this is, which decides pooling, prompt format and context limit.
+    ///   - dim: how many dimensions to store. Defaults to the model's recommendation. Truncation is
+    ///     only safe where the model was trained for it, which is what `recommendedDim` records.
     ///   - batchSeqs: how many chunks share one encode call (one sequence each).
-    public init(modelPath: String,
-                dim: Int = 256,
+    public init(spec: EmbeddingModel,
+                modelPath: String,
+                dim: Int? = nil,
                 batchSeqs: Int = 8,
-                maxTokens: Int = 508,
                 useGPU: Bool = true,
                 threads: Int = 4) throws {
         guard FileManager.default.fileExists(atPath: modelPath) else {
@@ -79,12 +85,16 @@ public final class Embedder {
             throw EmbedderError.modelLoadFailed(modelPath)
         }
         self.model = model
+        self.spec = spec
+        self.prompt = spec.prompt
         self.isEncoder = llama_model_has_encoder(model)
-        // n_embd is the hidden width (512); the usable embedding is the projected output (768).
-        // Getting this wrong silently returns a truncated vector, so read the output width.
-        self.nativeDim = Int(llama_model_n_embd_out(model))
-        self.dim = min(dim, Int(llama_model_n_embd_out(model)))
-        self.maxTokens = maxTokens
+        // n_embd is the hidden width; the usable embedding is the projected output. Getting this
+        // wrong silently returns a truncated vector, so read the output width.
+        let outputWidth = Int(llama_model_n_embd_out(model))
+        self.nativeDim = outputWidth
+        let requested = dim ?? (spec.recommendedDim > 0 ? spec.recommendedDim : outputWidth)
+        self.dim = min(requested, outputWidth)
+        self.maxTokens = max(64, spec.contextTokens)
         self.batchSeqs = max(1, batchSeqs)
 
         guard let vocab = llama_model_get_vocab(model) else { throw EmbedderError.modelLoadFailed(modelPath) }
@@ -98,7 +108,7 @@ public final class Embedder {
         cp.n_seq_max = UInt32(self.batchSeqs)
         cp.n_threads = Int32(threads)
         cp.n_threads_batch = Int32(threads)
-        cp.pooling_type = LLAMA_POOLING_TYPE_MEAN   // EmbeddingGemma 2 is trained with mean pooling
+        cp.pooling_type = spec.pooling == .cls ? LLAMA_POOLING_TYPE_CLS : LLAMA_POOLING_TYPE_MEAN
         cp.embeddings = true
 
         guard let ctx = llama_init_from_model(model, cp) else {
@@ -118,17 +128,17 @@ public final class Embedder {
     }
 
     public var description: String {
-        "EmbeddingGemma 2 | \(nativeDim)d native -> \(dim)d stored | mean pooled, non-causal | batch \(batchSeqs)"
+        "\(spec.displayName) | \(nativeDim)d native -> \(dim)d stored | \(spec.pooling.rawValue) pooled | batch \(batchSeqs)"
     }
 
     // MARK: - Public API
 
     public func embedQuery(_ query: String) throws -> [Float] {
-        try embedOne(TaskPrefix.query(query))
+        try embedOne(prompt.query(query))
     }
 
     public func embedDocument(title: String, text: String) throws -> [Float] {
-        try embedOne(TaskPrefix.document(title: title, text: text))
+        try embedOne(prompt.document(title: title, text: text))
     }
 
     /// Embeds one text as a single sequence. Returns a unit-length vector truncated to `dim`.

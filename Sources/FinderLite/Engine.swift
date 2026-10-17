@@ -21,22 +21,60 @@ final class Engine {
         set { cancelLock.lock(); _cancelRequested = newValue; cancelLock.unlock() }
     }
 
-    var dim: Int = 256
+    /// The settings live behind their own lock for the same reason as cancellation: the UI reads
+    /// them constantly, including while a long index is running, and must never block on the queue.
+    private let settingsLock = NSLock()
+    private var _settings = AppSettings.default
+    var settings: AppSettings {
+        get { settingsLock.lock(); defer { settingsLock.unlock() }; return _settings }
+        set { settingsLock.lock(); _settings = newValue; settingsLock.unlock() }
+    }
+
+    /// The model and the dimension decide which index file is open and how wide a vector is, so a
+    /// change to either has to throw away the loaded store, model and search index and rebuild them
+    /// on the next call.
+    func apply(_ new: AppSettings) {
+        let old = settings
+        settings = new
+        if old.modelID != new.modelID || old.customModelPath != new.customModelPath || old.dim != new.dim {
+            queue.async {
+                self.searcher = nil
+                self.embedder = nil
+                self.store = nil
+            }
+        }
+    }
+
+    var activeModel: EmbeddingModel {
+        ModelRegistry.active(settings)
+    }
+
+    var indexURL: URL {
+        Paths.indexFile(for: activeModel.id)
+    }
 
     private func prepareLocked() throws {
-        guard case .installed(let modelURL) = ModelDownloader.state() else {
+        let settings = self.settings
+        let model = ModelRegistry.active(settings)
+        let modelURL = ModelRegistry.fileURL(for: model, customPath: settings.customModelPath)
+        guard case .installed(let installed) = ModelDownloader.state(for: model, customPath: settings.customModelPath) else {
             throw NSError(domain: "FinderLite", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "model not downloaded yet"])
+                          userInfo: [NSLocalizedDescriptionKey:
+                            "\(model.displayName) is not downloaded yet"])
         }
         if store == nil {
-            store = try IndexStore(path: Paths.indexFile.path, dim: dim)
+            store = try IndexStore(path: Paths.indexFile(for: model.id).path, dim: settings.dim)
         }
         if embedder == nil {
-            embedder = try Embedder(modelPath: modelURL.path, dim: dim, useGPU: true)
+            // A custom GGUF has no recommended dimension, so the model's own output width wins and
+            // the setting is ignored rather than silently truncating a vector.
+            let dim = model.isCustom ? nil : settings.dim
+            embedder = try Embedder(spec: model, modelPath: installed.path, dim: dim, useGPU: true)
         }
         if searcher == nil, let s = store, let e = embedder {
             searcher = SearchEngine(store: s, embedder: e)
         }
+        _ = modelURL
     }
 
     func modelDescription(_ done: @escaping (String) -> Void) {
@@ -48,7 +86,11 @@ final class Engine {
 
     func stats(_ done: @escaping (IndexStats?) -> Void) {
         queue.async {
-            try? self.prepareLocked()
+            // Stats must work before the model is downloaded, since the folder list on first run
+            // needs to know what is already indexed.
+            if self.store == nil {
+                self.store = try? IndexStore(path: self.indexURL.path, dim: self.settings.dim)
+            }
             done(self.store?.stats())
         }
     }
@@ -60,8 +102,12 @@ final class Engine {
     /// Counts what a folder walk would find, without embedding anything. Cheap enough to run
     /// whenever the folder list changes, which is what lets the UI warn before indexing starts.
     func scan(folders: [URL], done: @escaping (ScanResult, Double, Bool) -> Void) {
+        let options = WalkOptions(settings: settings)
         queue.async {
-            let result = Indexer.plan(folders: folders, store: self.store)
+            if self.store == nil {
+                self.store = try? IndexStore(path: self.indexURL.path, dim: self.settings.dim)
+            }
+            let result = Indexer.plan(folders: folders, store: self.store, options: options)
             let stored = self.store?.meta("files_per_second").flatMap(Double.init)
             done(result, stored ?? Indexer.defaultFilesPerSecond, stored != nil)
         }
@@ -80,6 +126,7 @@ final class Engine {
                 }
                 for f in folders { try store.addFolder(f) }
                 let indexer = Indexer(store: store, embedder: embedder)
+                indexer.options = WalkOptions(settings: self.settings)
                 try indexer.index(folders: folders,
                                   progress: progress,
                                   isCancelled: { self.cancelRequested })
@@ -124,7 +171,12 @@ final class Engine {
 
     func folderPaths() -> [String] {
         var paths: [String] = []
-        queue.sync { paths = self.store?.folders().map(\.path) ?? [] }
+        queue.sync {
+            if self.store == nil {
+                self.store = try? IndexStore(path: self.indexURL.path, dim: self.settings.dim)
+            }
+            paths = self.store?.folders().map(\.path) ?? []
+        }
         return paths
     }
 
@@ -132,7 +184,28 @@ final class Engine {
     func openStoreOnly() {
         queue.async {
             if self.store == nil {
-                self.store = try? IndexStore(path: Paths.indexFile.path, dim: self.dim)
+                self.store = try? IndexStore(path: self.indexURL.path, dim: self.settings.dim)
+            }
+        }
+    }
+
+    /// Throws away every file and vector in the current model's index. The folders stay listed, so
+    /// the next run rebuilds the same scope from scratch.
+    func clearIndex(_ done: @escaping (Error?) -> Void) {
+        queue.async {
+            do {
+                if self.store == nil {
+                    self.store = try? IndexStore(path: self.indexURL.path, dim: self.settings.dim)
+                }
+                guard let store = self.store else {
+                    throw NSError(domain: "FinderLite", code: 4,
+                                  userInfo: [NSLocalizedDescriptionKey: "no index to clear"])
+                }
+                try store.clearFiles()
+                self.searcher?.reload()
+                done(nil)
+            } catch {
+                done(error)
             }
         }
     }

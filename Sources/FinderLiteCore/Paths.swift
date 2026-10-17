@@ -23,35 +23,26 @@ public enum Paths {
         return dir
     }
 
-    public static var modelFile: URL {
-        modelsDir.appendingPathComponent(ModelSpec.fileName)
+    /// Weights for a built-in model. A custom GGUF is used where the user keeps it.
+    public static func modelFile(for model: EmbeddingModel) -> URL {
+        modelsDir.appendingPathComponent(model.fileName)
     }
 
-    public static var indexFile: URL {
-        supportDir.appendingPathComponent("index.sqlite3")
+    /// One index per model, because vectors from different models are not comparable: a search
+    /// across two of them would return confident nonsense.
+    ///
+    /// The default model keeps the original name so an index built before this existed keeps
+    /// working, with no migration and no re-index.
+    public static func indexFile(for modelID: String) -> URL {
+        if modelID == ModelRegistry.defaultModelID {
+            return supportDir.appendingPathComponent("index.sqlite3")
+        }
+        let safe = modelID.replacingOccurrences(of: "/", with: "-")
+        return supportDir.appendingPathComponent("index-\(safe).sqlite3")
     }
-}
 
-/// The model we ship: EmbeddingGemma 2, text and code only, Q8_0.
-public enum ModelSpec {
-    public static let fileName = "embeddinggemma-2-Q8_0.gguf"
-    public static let displayName = "EmbeddingGemma 2 (text, Q8_0)"
-    public static let downloadURL = URL(string:
-        "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-Q8_0.gguf")!
-    public static let byteSize: Int64 = 309_855_456
-    public static let sha256 = "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
-    public static let licence = "Apache 2.0, by Google DeepMind"
-    public static var humanSize: String {
-        ByteCountFormatter.string(fromByteCount: byteSize, countStyle: .file)
-    }
-}
+    /// The default model's index. Kept because most of the code and every existing install uses it.
+    public static var indexFile: URL { indexFile(for: ModelRegistry.defaultModelID) }
 
-/// EmbeddingGemma 2 uses short task prefixes. Using the right one measurably improves ranking.
-public enum TaskPrefix {
-    public static func document(title: String, text: String) -> String {
-        "title: \(title) | text: \(text)"
-    }
-    public static func query(_ q: String) -> String {
-        "task: search result | query: \(q)"
-    }
+    public static var settingsFile: URL { supportDir.appendingPathComponent("settings.json") }
 }

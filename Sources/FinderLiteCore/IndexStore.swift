@@ -193,6 +193,15 @@ public final class IndexStore {
 
     private var fileIdCache: [String: Int64] = [:]
 
+    /// Drops every file and vector but keeps the folder list, so the next run rebuilds the same
+    /// scope from scratch. This is what "Clear index" does, and what switching model dimension needs.
+    public func clearFiles() throws {
+        try exec("DELETE FROM chunks;")
+        try exec("DELETE FROM files;")
+        try exec("DELETE FROM meta WHERE k='files_per_second';")
+        fileIdCache.removeAll()
+    }
+
     public func fileId(for path: String) -> Int64? {
         if let c = fileIdCache[path] { return c }
         guard let stmt = try? prepare("SELECT id FROM files WHERE path=?;") else { return nil }

@@ -121,24 +121,62 @@ public enum Chunker {
     }
 }
 
+/// What the walker is allowed to pick up. Derived from the user's settings, so the count the app
+/// promises before indexing is the same set of files the indexer then reads.
+public struct WalkOptions: Sendable {
+    public var skipHiddenFiles: Bool
+    public var maxFileBytes: Int64
+    public var excludeNames: Set<String>
+
+    public init(skipHiddenFiles: Bool = true,
+                maxFileBytes: Int64 = Int64(TextExtract.maxFileBytes),
+                excludeNames: Set<String> = TextExtract.skippedDirNames) {
+        self.skipHiddenFiles = skipHiddenFiles
+        self.maxFileBytes = maxFileBytes
+        self.excludeNames = Set(excludeNames.map { $0.lowercased() })
+    }
+
+    public init(settings: AppSettings) {
+        self.init(skipHiddenFiles: settings.skipHiddenFiles,
+                  maxFileBytes: Int64(max(1, settings.maxFileSizeMB)) * 1024 * 1024,
+                  excludeNames: Set(settings.excludePatterns))
+    }
+
+    public static let `default` = WalkOptions()
+
+    public func excludes(_ name: String) -> Bool {
+        excludeNames.contains(name.lowercased())
+    }
+}
+
 /// Walks folders and yields indexable files, with the skip rules applied.
 public enum FileWalker {
-    public static func files(in folders: [URL], progress: ((Int) -> Void)? = nil) -> [URL] {
+    public static func files(in folders: [URL],
+                             options: WalkOptions = .default,
+                             progress: ((Int) -> Void)? = nil) -> [URL] {
         var found: [URL] = []
         let fm = FileManager.default
+        var walk: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+        if options.skipHiddenFiles { walk.insert(.skipsHiddenFiles) }
         for folder in folders {
             let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey]
             guard let e = fm.enumerator(at: folder, includingPropertiesForKeys: keys,
-                                        options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                                        options: walk,
                                         errorHandler: { _, _ in true }) else { continue }
             for case let url as URL in e {
                 let name = url.lastPathComponent
                 if name.hasSuffix(".icloud") { continue }                       // iCloud placeholder, not local
-                if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                    if TextExtract.skippedDirNames.contains(name) { e.skipDescendants() }
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                if values?.isDirectory == true {
+                    if options.excludes(name) { e.skipDescendants() }
                     continue
                 }
+                if !options.skipHiddenFiles && name.hasPrefix(".") {
+                    // A hidden file the user asked to include is still only indexable if we know
+                    // how to read it, which isSupported decides below.
+                }
                 if !TextExtract.isSupported(url) { continue }
+                if let size = values?.fileSize, Int64(size) > options.maxFileBytes { continue }
                 found.append(FSPath.canonical(url))
                 if found.count % 500 == 0 { progress?(found.count) }
             }

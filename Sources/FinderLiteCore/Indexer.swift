@@ -41,6 +41,10 @@ public final class Indexer {
     /// in the database, so the estimate sharpens after the first pass.
     public static let defaultFilesPerSecond: Double = 1.5
 
+    /// Which files the walk is allowed to pick up. Defaults match the shipped behaviour, and the
+    /// app sets it from the user's settings.
+    public var options: WalkOptions = .default
+
     public init(store: IndexStore, embedder: Embedder) {
         self.store = store
         self.embedder = embedder
@@ -49,12 +53,12 @@ public final class Indexer {
     /// Counts the files a walk would find, and how many of them need work, without reading or
     /// embedding anything. Uses the same mtime and size comparison the real run uses, so the number
     /// the user is shown matches the number of files a run would touch.
-    public static func plan(folders: [URL], store: IndexStore?) -> ScanResult {
+    public static func plan(folders: [URL], store: IndexStore?, options: WalkOptions = .default) -> ScanResult {
         let known = store?.fileStates() ?? [:]
         var files = 0
         var pending = 0
         var bytes: Int64 = 0
-        for url in FileWalker.files(in: folders) {
+        for url in FileWalker.files(in: folders, options: options) {
             files += 1
             guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
                   let mtime = values.contentModificationDate, let size = values.fileSize else {
@@ -89,7 +93,7 @@ public final class Indexer {
         p.phase = "scanning folders"
         progress(p)
 
-        let all = FileWalker.files(in: folders)
+        let all = FileWalker.files(in: folders, options: options)
         let known = store.fileStates()
 
         // Anything previously indexed under these folders that is gone now gets dropped.
@@ -167,7 +171,7 @@ public final class Indexer {
             var i = 0
             while i < pieces.count {
                 let group = Array(pieces[i..<min(i + embedder.batchSeqs, pieces.count)])
-                let inputs = group.map { TaskPrefix.document(title: title, text: $0.text) }
+                let inputs = group.map { embedder.prompt.document(title: title, text: $0.text) }
                 let vectors = try embedder.embedMany(inputs)
                 for (piece, vec) in zip(group, vectors) {
                     stored.append((offset: piece.offset, text: piece.text, vec: vec))
