@@ -69,8 +69,78 @@ docs and source code to be searchable by meaning on a small machine, this is the
                                               └───────────────────────┘
 ```
 
-One process, one SQLite file per model, and the model is not loaded until you search. The whole thing
-is about 3,100 lines of Swift, including the command line.
+One process, one SQLite file per model, and the model is not loaded until you search. About 4,300
+lines of Swift: 1,640 in the core library, the rest in the app, the views and the command line.
+
+### The three pieces of code that decide whether this works
+
+**Packing sequences into one encode call.** This is why the app is faster than the same model behind
+a server. Eight passages go into one `llama_batch`, each with its own sequence id, and come back as
+eight vectors:
+
+```swift
+var batch = llama_batch_init(Int32(flat.count), 0, Int32(texts.count))
+defer { llama_batch_free(batch) }
+var idx = 0
+for (seq, len) in lengths.enumerated() {
+    for pos in 0..<len {
+        batch.token[idx] = flat[idx]
+        batch.pos[idx] = Int32(pos)
+        batch.seq_id[idx]![0] = Int32(seq)     // which sequence this token belongs to
+        idx += 1
+    }
+}
+batch.n_tokens = Int32(flat.count)
+let rc = isEncoder ? llama_encode(ctx, batch) : llama_decode(ctx, batch)
+```
+
+`llama_batch_init` rather than `llama_batch_get_one`, because the latter hands back a batch pointing
+at the caller's token array and Swift only guarantees that pointer for the duration of the call. Under
+optimisation the batch dangles before the encode reads it. That was a release-only crash.
+
+**Truncating 768 dimensions to 256, then normalising.** EmbeddingGemma 2 is Matryoshka trained, so
+the first 256 values of the vector are a usable embedding on their own. A third of the disk, a third
+of the dot product, and ranking barely moves:
+
+```swift
+var v = Array(UnsafeBufferPointer(start: ptr, count: nativeDim))
+if dim < nativeDim { v = Array(v[0..<dim]) }       // 768 -> 256
+var norm: Float = 0
+for x in v { norm += x * x }
+norm = sqrt(norm)
+if norm > 0 { for i in v.indices { v[i] /= norm } }
+```
+
+**One dot product per chunk, over one contiguous matrix.** Every stored vector is already unit length,
+so cosine similarity is a dot product, and the whole index sits in a single `[Float]` buffer:
+
+```swift
+matrix.withUnsafeBufferPointer { m in
+    q.withUnsafeBufferPointer { qp in
+        guard let mb = m.baseAddress, let qb = qp.baseAddress else { return }
+        for i in 0..<n {
+            var dot: Float = 0
+            vDSP_dotpr(mb + i * dim, 1, qb, 1, &dot, vDSP_Length(dim))
+            scores[i] = dot
+        }
+    }
+}
+```
+
+The prompt format is the fourth thing that matters and it is easy to get wrong, so it travels with the
+model rather than living in the app:
+
+```swift
+/// EmbeddingGemma 2: short task prefixes on both sides.
+public static let embeddingGemma2 = PromptFormat(
+    documentTemplate: "title: {title} | text: {text}",
+    queryTemplate: "task: search result | query: {query}")
+
+/// BGE: the query carries an instruction, the document does not.
+public static let bge = PromptFormat(
+    documentTemplate: "{text}",
+    queryTemplate: "Represent this sentence for searching relevant passages: {query}")
+```
 
 ## Measured on real hardware
 
@@ -203,6 +273,8 @@ $BIN hotkeytest                      # check a shortcut parses (--register to tr
 $BIN selftest                        # verify the pipeline against itself
 $BIN smoke                           # drive the app's state machine with no window
 $BIN pausetest                       # prove that Pause actually stops a running index
+$BIN trace                           # the launch log, and what the last run left behind
+$BIN crashtest                       # die on purpose, to prove the crash trace works
 ```
 
 Switching model from the terminal:
@@ -419,25 +491,96 @@ every run.
 
 ## Scope
 
-Deliberately out of scope: OCR and screenshots, audio and video, images, DOCX, a global hotkey,
-notarised distribution, and any form of network access after the model download. Each of those is a
-good idea and none of them is needed to answer "where is the file about the thing I remember".
+Deliberately out of scope: OCR and screenshots, audio and video, images, DOCX, and any form of network
+access after the model download. Each of those is a good idea and none of them is needed to answer
+"where is the file about the thing I remember". Notarised distribution is out of scope on purpose: a
+project you build yourself does not need an installer, and a signing certificate is a gate, not a
+feature.
 
-## Contributing
+## Where the code lives
 
-The parts worth your time, roughly in order of value:
+Two targets. `FinderLiteCore` is the library and does all the work; `FinderLite` is the app, the views
+and the command line. Nothing in the core imports SwiftUI, which is why the whole thing is testable
+from a terminal.
 
-1. **Hybrid ranking.** A small BM25 or FTS5 pass next to the vectors, so invoice numbers and error
-   codes hit exactly as typed. The table already stores chunk text.
-2. **Incremental watching.** An FSEvents listener so new and changed files are picked up without
-   pressing Index now.
-3. **DOCX and RTF.** Both are zipped XML, both are common, neither is hard.
-4. **A menu bar item and a global hotkey.** `RegisterEventHotKey` needs no extra permission.
-5. **Index compaction.** Vectors for deleted files are removed, but the file does not shrink.
+```
+Sources/FinderLiteCore/            1,640 lines, no UI, no AppKit
+  Embedder.swift          260   llama.cpp context, batched encode, pooling, 768 -> 256d
+  IndexStore.swift        302   SQLite (WAL, busy timeout), folders / files / chunks, upsert
+  Indexer.swift           233   walk, diff against the store, chunk, embed, commit, cancel
+  ModelRegistry.swift     166   the three built-in models, prompt formats, pooling, custom GGUF
+  TextExtract.swift       186   which files are readable, UTF-8 and NUL checks, skip rules
+  ModelDownloader.swift   140   download, size check, SHA-256, symlink-safe state
+  Settings.swift          133   AppSettings, one JSON file shared with the CLI
+  Search.swift            129   cosine over the packed matrix, filename boost, snippet picking
+  Paths.swift              48   Application Support layout, one index file per model
+  Format.swift             39   duration formatting, because "1 minutes" is a bug
 
-Before opening a pull request: `swift build`, `$BIN selftest`, and `$BIN bench` on your machine. If
-you change the embedding path, `selftest` must still pass, because that is the only thing standing
-between you and a silently worse index.
+Sources/FinderLite/                2,690 lines, the app and the CLI
+  CLI.swift               665   every command, including the self tests
+  AppState.swift          405   the app's state machine, one place settings changes land
+  SettingsView.swift      318   the four Settings tabs
+  SearchView.swift        304   the search screen, folder menu, estimate banner
+  OnboardingView.swift    255   model download and folder picking
+  Engine.swift            212   one serial queue owns llama.cpp and SQLite, plus cancel and settings locks
+  CrashTrace.swift        187   launch log, signal handlers, the previous run's crash line
+  HotKey.swift            168   Carbon RegisterEventHotKey, spec parsing and formatting
+  AppMain.swift           156   the scenes: window, menu bar item, Settings
+  main.swift               19   one binary, two faces: no arguments is the app, an argument is a command
+```
+
+## Fork it and build on it
+
+```bash
+git clone https://github.com/harishkotra/finder-lite
+cd finder-lite
+swift build                    # debug, about a minute
+swift build -c release
+./build.sh                     # assembles and ad-hoc signs dist/Finder Lite.app
+```
+
+`swift build` needs the network once: the prebuilt `llama.xcframework` comes from a pinned release URL
+with a checksum in `Package.swift`, so nothing large is committed here.
+
+The binary is both the app and the CLI, which is what makes it workable without a window:
+
+```bash
+BIN=$(swift build -c release --show-bin-path)/finder-lite
+$BIN selftest                  # the embedding path agrees with itself
+$BIN smoke                     # drives the app's own state machine headlessly
+$BIN pausetest                 # Pause really stops a run
+$BIN crashtest && $BIN trace    # the crash reporter reports a crash
+```
+
+Two habits worth keeping. Run the **release** binary, not just the debug one: two bugs in this project
+only ever appeared under optimisation. And when you change the embedding path, `selftest` has to still
+pass, because it is the only thing standing between you and a silently worse index.
+
+**Features worth building, roughly in order of value:**
+
+1. **Hybrid ranking.** A BM25 or FTS5 pass next to the vectors, so invoice numbers, error codes and
+   function names hit exactly as typed. `chunks` already stores the text and there is already a
+   `vDSP` scoring loop in `Search.swift` to blend with. This is the highest value change in the list.
+2. **Watching the folders (FSEvents).** Today a new file waits for the next Index now. An FSEvents
+   listener that debounces and calls `Indexer.plan` would make it feel like a real search tool.
+   `Indexer.plan` already computes exactly what changed, so the work is in the event plumbing.
+3. **Index compaction.** Deleting files removes their rows but the SQLite file does not shrink. A
+   `VACUUM` after a removal, or a periodic rebuild, is a small change in `IndexStore.swift`.
+4. **DOCX, RTF and ODT.** All zipped XML, all common, none hard. `TextExtract.swift` is the only file
+   that needs to know.
+5. **A score floor.** Hide results below a similarity the user chooses, instead of padding the list
+   with the least bad matches. `AppSettings` plus one filter in `Search.swift`.
+6. **Quick Look from the results list.** `QLPreviewPanel` over the selected hit, in `SearchView.swift`.
+7. **Named collections.** Separate indexes for work and personal, with a scope switch. `Paths.swift`
+   already parameterises the index file by name, so this is mostly settings and UI.
+8. **OCR for screenshots and scanned PDFs.** The one thing that genuinely needs a second model, which
+   is why it is last: it changes the download size, which is the whole point of this build.
+
+**Before opening a pull request:** `swift build`, `$BIN selftest`, `$BIN smoke`, `$BIN pausetest`, and
+a `$BIN bench` run on your machine with the number in the description. If you add a model, it has to
+bring its own prompt format and pooling, and it has to rank correctly in `selftest` before it is
+listed. If you add a setting, it goes in `AppSettings` and every entry point reads it from there: the
+GUI and the CLI both honour the same file, and a setting that only one of them respects is a bug.
 
 ## Troubleshooting
 

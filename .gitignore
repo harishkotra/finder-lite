@@ -1,35 +1,112 @@
-# macOS
+# Finder Lite .gitignore
+#
+# Everything tracked in this repo is source, docs and content, and nothing else. Build output,
+# downloaded model weights, local index files and runtime logs are all regenerable, so none of them
+# belongs in a commit. If you find yourself adding an exception here, ask whether the file can be
+# produced by `./build.sh` or by the app on first run. If it can, it stays ignored.
+
+# --- macOS ------------------------------------------------------------------
 .DS_Store
+.AppleDouble
+.LSOverride
 ._*
+Icon?
 .Spotlight-V100
 .Trashes
+.fseventsd
+.DocumentRevisions-V100
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
 
-# Swift / SwiftPM
+# --- Swift / SwiftPM --------------------------------------------------------
 .build/
 .swiftpm/
-*.xcodeproj
-*.xcworkspace
+.index-build/
 Package.resolved
-DerivedData/
 *.dSYM
+*.dSYM.zip
 *.o
 *.a
+*.swiftmodule
 
-# Build output
+# --- Xcode (this project is SwiftPM only, but forks may open it in Xcode) ---
+*.xcodeproj
+*.xcworkspace
+!*.xcworkspace/contents.xcworkspacedata
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.moved-aside
+*.pbxuser
+*.perspectivev3
+DerivedData/
+playground.xcworkspace
+
+# --- Build output and packaging --------------------------------------------
 dist/
 build/
+*.app
+*.zip
+*.dmg
+*.pkg
+*.tar.gz
+*.ipa
 
-# Editors
+# --- Local runtime state (never part of the project) ------------------------
+# The app writes these under ~/Library/Application Support/FinderLite, but a build run from the
+# repo root can leave them here, and they are the user's index, not the project's source.
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+settings.json
+launch.log
+launch-previous.log
+models/
+*.gguf
+*.safetensors
+*.bin
+*.mlmodel
+
+# --- Logs and crash reports -------------------------------------------------
+*.log
+logs/
+*.ips
+*.crash
+core.*
+
+# --- Secrets: this project needs none, so anything like this is a mistake ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
+service-account*.json
+
+# --- Editors and tooling ----------------------------------------------------
 .vscode/
 .idea/
 *.swp
 *.swo
+*~
+.history/
+.nvim/
+.tags
+.claude/
+.cursor/
+.aider*
+.continue/
+.hermes/
 
-# Local experiments
+# --- Scratch, coverage, profiling ------------------------------------------
 scratch/
-*.sqlite3
-*.sqlite3-wal
-*.sqlite3-shm
-
-# Model weights are downloaded by the app, never committed
-*.gguf
+tmp/
+temp/
+coverage/
+*.lcov
+*.profraw
+*.trace

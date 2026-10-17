@@ -7,7 +7,7 @@ against the annual plan". You know the file exists. You cannot name it.
 A local embedding model solves that, and in October 2026 Google made it easy: EmbeddingGemma 2 is
 Apache 2.0, 740M parameters in full, and small enough to run on a laptop. The obvious build is the
 full multimodal one. I went the other way and built the smallest useful version: text, Markdown, code
-and PDF text, a 295 MB download, one SQLite file, and about 2,150 lines of Swift.
+and PDF text, a 295 MB download, one SQLite file, and about 4,300 lines of Swift.
 
 It is called Finder Lite. Everything below is measured on an M2 mini with 8 GB of RAM, and every
 number is reproducible with a command in the repo.
@@ -35,6 +35,107 @@ No vector database. No second service. No Python. At 256 dimensions a chunk's ve
 100,000 chunks is 100 MB of floats and a `vDSP_dotpr` loop answers a query in a few tens of
 milliseconds. An approximate index would be faster and much more code, and this is the version I
 wanted to be able to read end to end.
+
+## What it looks like inside
+
+Two targets. The core library does all the work and imports no UI framework at all, which is why every
+part of this is drivable from a terminal. The app target is the views, the state machine and the
+command line.
+
+```
+        first run                                    every search
+  ┌──────────────────┐                        ┌──────────────────────┐
+  │ download 295 MB  │                        │ type a sentence      │
+  │ verify sha256    │                        │ embed the query      │
+  └────────┬─────────┘                        │ 1 x 768 -> 256d      │
+           │                                  └──────────┬───────────┘
+  ┌────────▼─────────┐    ┌──────────────┐               │
+  │ pick folders     │    │ llama.cpp    │               │
+  │ (NSOpenPanel)    │    │ Metal, 8 seqs│               │
+  └────────┬─────────┘    │ per encode   │               │
+           │              └──────┬───────┘               │
+  ┌────────▼─────────────────────▼────────┐              │
+  │ walk + extract + chunk + embed         │              │
+  │ incremental: mtime + size decide       │              │
+  └────────┬───────────────────────────────┘              │
+           │                                              │
+  ┌────────▼───────────────────────────────┐   ┌──────────▼───────────┐
+  │ index.sqlite3                          │   │ cosine over every    │
+  │  folders / files / chunks(text + vec)  │──▶│ chunk, vDSP, top-k   │
+  └────────────────────────────────────────┘   └──────────┬───────────┘
+                                                          │
+                                              ┌───────────▼───────────┐
+                                              │ best chunk per file   │
+                                              │ + small name boost    │
+                                              └───────────────────────┘
+```
+
+Three pieces of code carry the whole thing.
+
+**Eight sequences per encode call.** This is the difference between 13.3 chunks/s and the 9.8 chunks/s
+the same model manages behind `llama-server`. Each passage gets its own sequence id inside one batch:
+
+```swift
+var batch = llama_batch_init(Int32(flat.count), 0, Int32(texts.count))
+defer { llama_batch_free(batch) }
+var idx = 0
+for (seq, len) in lengths.enumerated() {
+    for pos in 0..<len {
+        batch.token[idx] = flat[idx]
+        batch.pos[idx] = Int32(pos)
+        batch.seq_id[idx]![0] = Int32(seq)     // which sequence this token belongs to
+        idx += 1
+    }
+}
+batch.n_tokens = Int32(flat.count)
+let rc = isEncoder ? llama_encode(ctx, batch) : llama_decode(ctx, batch)
+```
+
+Note `llama_batch_init` and not `llama_batch_get_one`. The latter returns a batch that points at the
+caller's token array, and Swift only guarantees that pointer for the duration of the call, so under
+optimisation the batch dangles before the encode reads it. That cost me a release-only crash, and it
+is why the self tests run against the release binary.
+
+**768 dimensions down to 256, then normalise.** The model is Matryoshka trained, so the first 256
+values are a usable embedding on their own:
+
+```swift
+var v = Array(UnsafeBufferPointer(start: ptr, count: nativeDim))
+if dim < nativeDim { v = Array(v[0..<dim]) }       // 768 -> 256
+var norm: Float = 0
+for x in v { norm += x * x }
+norm = sqrt(norm)
+if norm > 0 { for i in v.indices { v[i] /= norm } }
+```
+
+Every vector is unit length by the time it is stored, which is what makes the query a plain dot
+product. The whole index is one contiguous `[Float]` buffer, so a query is one loop:
+
+```swift
+matrix.withUnsafeBufferPointer { m in
+    q.withUnsafeBufferPointer { qp in
+        guard let mb = m.baseAddress, let qb = qp.baseAddress else { return }
+        for i in 0..<n {
+            var dot: Float = 0
+            vDSP_dotpr(mb + i * dim, 1, qb, 1, &dot, vDSP_Length(dim))
+            scores[i] = dot
+        }
+    }
+}
+```
+
+**And the prompt format travels with the model**, because using the wrong wrapper silently hurts
+ranking rather than failing:
+
+```swift
+public static let embeddingGemma2 = PromptFormat(
+    documentTemplate: "title: {title} | text: {text}",
+    queryTemplate: "task: search result | query: {query}")
+
+public static let nomic = PromptFormat(
+    documentTemplate: "search_document: {text}",
+    queryTemplate: "search_query: {query}")
+```
 
 ## The numbers
 
@@ -177,6 +278,14 @@ before the crash and copied with `write`; and a closure that touches anything ou
 become the C function pointer that `signal` and `NSSetUncaughtExceptionHandler` require, so both
 handlers are top-level functions.
 
+The follow-up report was a frozen window rather than a crash: the app opens, the first screen appears,
+and then the main thread blocks. A hang leaves no crash line at all, and my own `trace` command deleted
+the log before reading it, which threw away the only evidence. Both are fixed: the log rotates to
+`launch-previous.log`, a run that never finished starting up is reported by name, and a watchdog writes
+`stall: startup had not finished after 15s, still in <step>` so even a force quit leaves a named step.
+Verified by starting the app with no window server so it genuinely hung, then reading the next run's
+report of it.
+
 ## What is in the index
 
 ```
@@ -207,9 +316,10 @@ chain worked.
 
 ## What I would do next
 
-Hybrid ranking (a BM25 pass beside the vectors, so invoice numbers match exactly), an FSEvents
-watcher so new files appear without pressing Index now, and DOCX support, because both are zipped XML
-and both are common. A global hotkey is about forty lines and needs no extra permission.
+Hybrid ranking first (a BM25 or FTS5 pass beside the vectors, so invoice numbers and error codes match
+exactly), then an FSEvents watcher so new files appear without pressing Index now, then DOCX and RTF,
+which are both zipped XML and both common. After that: a score floor so weak matches can be hidden, and
+index compaction, because deleting files removes their rows but the SQLite file does not shrink.
 
 What I would not add is the multimodal encoders. That is a different app, and it already exists.
 
