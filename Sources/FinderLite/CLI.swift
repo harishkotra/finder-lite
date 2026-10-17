@@ -39,21 +39,24 @@ enum CLI {
 
     // MARK: - Commands
 
-    /// Prints the launch log, and the crash the previous run left behind.
+    /// Prints the previous run's log and this one, so a hung run can be read after the fact.
     static func trace(_ args: [String]) {
-        let lines = args.contains("--all") ? 200 : 24
+        let lines = args.contains("--all") ? 400 : 30
         if let crash = CrashTrace.previousCrash {
-            print("previous run crashed: \(crash)")
+            print("previous run: \(crash)")
         } else {
-            print("previous run left no crash line")
+            print("previous run: no crash and no stall recorded")
         }
-        print("\nlog: \(CrashTrace.fileURL.path)")
-        guard let text = try? String(contentsOf: CrashTrace.fileURL, encoding: .utf8) else {
-            print("(no log yet)")
-            return
-        }
-        for line in text.split(separator: "\n").suffix(lines) {
-            print("  \(line)")
+        for (label, url) in [("previous run", CrashTrace.previousFileURL),
+                             ("this run", CrashTrace.fileURL)] {
+            print("\n\(label) log: \(url.path)")
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+                print("  (nothing)")
+                continue
+            }
+            for line in text.split(separator: "\n").suffix(lines) {
+                print("  \(line)")
+            }
         }
     }
 

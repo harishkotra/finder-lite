@@ -98,6 +98,7 @@ final class AppState: ObservableObject {
         CrashTrace.step("bootstrap: register the shortcut")
         registerHotKey()
         CrashTrace.step("bootstrap: done")
+        CrashTrace.startupFinished()
     }
 
     var activeModel: EmbeddingModel { ModelRegistry.active(settings) }
@@ -222,12 +223,20 @@ final class AppState: ObservableObject {
         self.downloader = downloader
         phase = .downloading
         downloadProgress = 0
+        CrashTrace.step("download: start \(model.displayName) from \(model.downloadURL?.host ?? "no url")")
+        var lastMilestone = -1
         downloader.download(progress: { fraction in
+            let milestone = Int(fraction * 10)
+            if milestone != lastMilestone {
+                lastMilestone = milestone
+                CrashTrace.note("download: \(milestone * 10)%")
+            }
             Task { @MainActor in self.downloadProgress = fraction }
         }, completion: { result in
             Task { @MainActor in
                 switch result {
                 case .success:
+                    CrashTrace.note("download: finished and verified")
                     self.refreshPhase()
                     Engine.shared.modelDescription { d in
                         Task { @MainActor in self.modelDescription = d }
@@ -235,6 +244,7 @@ final class AppState: ObservableObject {
                     self.refreshStats()
                     self.refreshEstimate()
                 case .failure(let error):
+                    CrashTrace.note("download: failed \(error)")
                     self.errorMessage = "Download failed: \(error)"
                     self.phase = .needsModel
                 }

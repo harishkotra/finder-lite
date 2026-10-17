@@ -84,13 +84,60 @@ enum CrashTrace {
     /// The previous run's crash, if it left one. Set by `beginRun()`.
     private(set) static var previousCrash: String?
 
-    /// Call once, before anything else. Reads the previous run's crash and starts a fresh log.
+    /// Call once, before anything else. Reads the previous run's log, rotates it, starts a fresh one.
     @discardableResult
     static func beginRun() -> String? {
-        previousCrash = lastCrashLine()
-        try? FileManager.default.removeItem(at: fileURL)
+        previousCrash = previousRunProblem()
+        // Rotate rather than delete. The previous log is the only evidence a hung run leaves behind,
+        // and an earlier version of this deleted it before reading it, which threw away the answer.
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            try? FileManager.default.removeItem(at: previousFileURL)
+            try? FileManager.default.moveItem(at: fileURL, to: previousFileURL)
+        }
         crashLogPath = Array(fileURL.path.utf8CString)
         return previousCrash
+    }
+
+    static var previousFileURL: URL { Paths.supportDir.appendingPathComponent("launch-previous.log") }
+
+    /// What went wrong last time, from the log the last run left: a crash, or a run that never
+    /// finished starting up. A hang leaves no crash line at all, so the second case is the one that
+    /// catches a frozen window.
+    static func previousRunProblem() -> String? {
+        guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { return nil }
+        let lines = text.split(separator: "\n").map(String.init)
+        if let crash = lines.last(where: { $0.hasPrefix("crash") }) { return crash }
+        // Only a GUI run is expected to reach the end of bootstrap. A command line run never does,
+        // and reporting that as a stall would be noise.
+        guard lines.contains(where: { $0.contains("main: opening the app window") }) else { return nil }
+        guard !lines.contains(where: { $0.contains("bootstrap: done") }) else { return nil }
+        guard let last = lines.last(where: { $0.hasPrefix("step ") }) else { return nil }
+        return "the last run never finished starting up, it stopped during \(stepName(in: last))"
+    }
+
+    /// "step 10:44:44.800 bootstrap: register the shortcut" becomes "bootstrap: register the shortcut".
+    static func stepName(in line: String) -> String {
+        let parts = line.split(separator: " ")
+        return parts.dropFirst(2).joined(separator: " ")
+    }
+
+    /// The last step this process reached, for a watchdog or a report.
+    static var currentStepName: String { currentStep }
+
+    /// Says so in the log if startup has not finished after a while, so a frozen window still leaves
+    /// a record even if the process is killed before it can write anything else.
+    static func installStartupWatchdog(seconds: Double = 15) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+            guard !finishedStartup else { return }
+            record("stall: startup had not finished after \(Int(seconds))s, still in \(currentStep)")
+        }
+    }
+
+    private static var finishedStartup = false
+
+    /// Marks startup as complete, which is what the watchdog checks.
+    static func startupFinished() {
+        finishedStartup = true
     }
 
     /// The last crash line in the log, which is the one worth showing.

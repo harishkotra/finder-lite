@@ -7,6 +7,7 @@ import Foundation
 // one this is built on, and the app has to be able to say what it was doing when it died.
 CrashTrace.beginRun()
 CrashTrace.installHandlers()
+CrashTrace.installStartupWatchdog()
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments.isEmpty {
