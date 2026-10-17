@@ -110,3 +110,4 @@ coverage/
 *.lcov
 *.profraw
 *.trace
+content/

@@ -140,6 +140,10 @@ final class AppState: ObservableObject {
         mutate(&next)
         next = next.sanitised()
         let before = settings
+        // A no-op change must not republish or rewrite the settings file: the menu bar extra
+        // reports its state through this same path on every graph update, and a write back into
+        // `settings` there re-enters SwiftUI mid-update.
+        guard next != before else { return }
         settings = next
         SettingsStore.save(next)
         Engine.shared.apply(next)

@@ -52,7 +52,15 @@ struct FinderLiteApp: App {
 
         MenuBarExtra(isInserted: Binding(
             get: { state.settings.showInMenuBar },
-            set: { on in state.update { $0.showInMenuBar = on } }
+            // On macOS 27 the MenuBarExtra controller re-sets this binding inside its own KVO
+            // notification, even when the value did not change. Writing straight back into
+            // `settings` here re-invalidates the view graph from within the graph update, which
+            // re-sets the binding: an infinite loop that spins the main thread at full CPU and
+            // starves the startup task. Deferring the write breaks the cycle, and the equality
+            // guard in `update` makes the repeated write a no-op.
+            set: { on in
+                DispatchQueue.main.async { state.update { $0.showInMenuBar = on } }
+            }
         )) {
             MenuBarMenu().environmentObject(state)
         } label: {

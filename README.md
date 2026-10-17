@@ -3,10 +3,6 @@
 Search your Mac by what is inside the file, not what the file is called. Text, Markdown, code and
 PDFs. Everything runs on your machine, offline, with a 295 MB model instead of an 865 MB one.
 
-[**Built By Harish Kotra**](https://harishkotra.me)
-
-[Checkout my other builds](https://dailybuild.xyz)
-
 ---
 
 ## The problem this solves
